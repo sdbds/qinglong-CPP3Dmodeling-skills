@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:; connect-src blob: data:">
+<title>__TITLE__</title>
+<style>
+* { box-sizing:border-box; letter-spacing:0 }
+:root { font:14px/1.4 "Segoe UI","Microsoft YaHei",sans-serif; color:#1c2935; background:#e9edf2; --teal:#11728b }
+body { margin:0; user-select:none; overflow:hidden }
+canvas { position:fixed; inset:0; display:block; cursor:grab; touch-action:none }
+canvas:active { cursor:grabbing }
+header,footer,.group,nav,label,h1 { display:flex; align-items:center }
+header,footer { position:fixed; left:0; right:0; pointer-events:none }
+header { top:max(22px,env(safe-area-inset-top)); padding:0 28px; justify-content:space-between }
+h1 { font-size:18px; font-weight:650; margin:0; gap:12px }
+h1 svg { color:var(--teal); width:27px; height:27px }
+small { font:600 13px "Segoe UI",sans-serif; color:var(--teal); border-left:1px solid #adbcc8; padding-left:12px }
+button { color:inherit; font:inherit; font-weight:600; cursor:pointer; background:none; border:0; border-radius:5px;
+         display:grid; place-items:center; padding:0; height:38px; min-width:38px; transition:background .15s }
+button:focus-visible,input:focus-visible { outline:2px solid #29a7d6; outline-offset:2px }
+button:hover { background:#ccdbe54d }
+button svg,label svg { width:19px; height:19px; stroke-width:1.8 }
+button,nav,header .group { pointer-events:auto }
+header .group { background:#fff; padding:4px; border:1px solid #cdd6df; border-radius:8px }
+header button { min-width:76px; height:33px; color:#56626b }
+header button[aria-pressed=true] { color:white; background:#172330 }
+#hair-segs { position:fixed; top:calc(max(22px,env(safe-area-inset-top)) + 50px); right:28px; display:flex; flex-wrap:wrap; gap:4px;
+             background:#fffd; backdrop-filter:blur(6px); padding:4px 6px; border:1px solid #cdd6df; border-radius:8px; pointer-events:auto; max-width:calc(100% - 56px) }
+#hair-segs[hidden] { display:none }
+#hair-segs button { min-width:48px; height:28px; padding:0 8px; font-size:12px; color:#455564; touch-action:manipulation }
+#hair-segs button[aria-pressed=true] { color:#fff; background:var(--teal) }
+#hair-segs button:disabled { opacity:.35; cursor:default; pointer-events:none }
+#hair-segs .sep { width:1px; height:18px; background:#cfd8e2; margin:0 2px; align-self:center }
+footer { justify-content:center; bottom:max(24px,env(safe-area-inset-bottom)) }
+nav { gap:10px; padding:7px; border-radius:8px; color:#f5f8fb; background:#182530; box-shadow:0 4px 18px #152d4221 }
+.group { gap:2px }
+#shots button { min-width:62px; font-weight:500 }
+nav button[aria-pressed=true] { color:#a4e6ff; background:#304c5b }
+label { gap:10px; padding:0 18px; border-inline:1px solid #ffffff30; height:24px; color:#dbedf5 }
+input { width:115px; margin:0; accent-color:#7fd7f3; cursor:ew-resize }
+output { font-size:13px; width:38px; text-align:right; font-variant-numeric:tabular-nums }
+#info { position:fixed; inset:40% 8% auto; text-align:center; padding:18px; color:var(--teal) }
+[hidden] { display:none }
+@media(max-width:680px) {
+  header { top:max(14px,env(safe-area-inset-top)); padding:0 14px }
+  h1 { font-size:16px; gap:8px } h1 svg { width:22px; height:22px } small { display:none }
+  header button { min-width:66px }
+  #hair-segs { top:calc(max(14px,env(safe-area-inset-top)) + 44px); right:14px; max-width:calc(100% - 28px) }
+  footer { bottom:max(12px,env(safe-area-inset-bottom)) }
+  nav { display:grid; grid-template-columns:1fr auto; gap:4px; width:min(380px,calc(100% - 24px)); padding:6px 8px }
+  #shots button { min-width:0; flex:1 }
+  label { grid-area:2/1/3/3; border-inline:none; border-top:1px solid #ffffff24; padding:4px 10px 0; height:41px }
+  input { flex:1; min-width:0 }
+}
+@media(max-height:500px) {
+  footer { bottom:6px } header { top:6px }
+  #hair-segs { top:44px; right:14px; max-width:calc(100% - 28px) }
+  nav { display:flex; width:auto; padding:4px; gap:6px }
+  #shots button { min-width:47px }
+  label { border:none; padding:0 6px; width:155px }
+}
+</style>
+<body>
+<canvas aria-label="3D Avatar Preview"></canvas>
+<header>
+  <h1>__TITLE__<small>MToon / PBR</small></h1>
+  <div id="shaders" class="group" role="group" aria-label="Shader Mode">
+    <button data-mode="toon" aria-pressed="true">MToon</button><button data-mode="pbr" aria-pressed="false">PBR</button>
+  </div>
+</header>
+<div id="hair-segs" role="group" aria-label="Hair Segments" hidden title="单击切换显隐，双击或 Shift+单击 独显单段">
+  <button data-hair-action="all" aria-pressed="true">全部</button>
+  <button data-hair-action="none" aria-pressed="false">无发</button>
+  <span class="sep" aria-hidden="true"></span>
+  <button data-hair-seg="base" aria-pressed="true">底壳</button>
+  <button data-hair-seg="front" aria-pressed="true">前发</button>
+  <button data-hair-seg="side" aria-pressed="true">侧发</button>
+  <button data-hair-seg="back" aria-pressed="true">后发</button>
+  <button data-hair-seg="top" aria-pressed="true">呆毛/头饰</button>
+</div>
+<footer>
+  <nav aria-label="Camera and Lighting">
+    <div id="shots" class="group" role="group" aria-label="Presets">
+      <button data-shot="body">全身</button><button data-shot="face">面部</button>
+      <button data-shot="costume">服饰</button><button data-shot="shoes">鞋履</button>
+    </div>
+    <label title="主光方位"><input id="light-angle" aria-label="主光方位" type="range" min="-180" max="180" value="-28"><output id="light-output">-28°</output></label>
+    <div class="group">
+      <button id="turn" aria-pressed="false" title="自动旋转" aria-label="自动旋转"></button>
+      <button id="reset" title="重置视角与灯光" aria-label="重置视角与灯光"></button>
+    </div>
+  </nav>
+</footer>
+<div id="info" role="status">正在加载模型…</div>
+<script id="vrm" type="application/octet-stream">__VRM_BYTES__</script>
+<script>__VIEWER_CODE__</script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+# Keep checksummed payloads byte-for-byte identical across Git configurations.
+skills/qinglong-cpp3dmodeling-skills/** -text
+preview-src/** text eol=lf
+*.png binary

@@ -66,3 +66,16 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Local development, QA screenshots and Windows portable builds
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+/release/
+/preview-src/checks/
+/.env
+/.env.*
+*.vrm
+*.vrma
+*.glb

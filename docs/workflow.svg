@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 636" width="1080" height="636" role="img" aria-labelledby="title desc">
+  <title id="title">Avatar production workflow</title>
+  <desc id="desc">Approve the brief and eight views. Check the bare face before making hair. Stop and correct mismatches until the current model passes. Build hair and body, materials, rig, expressions, then validate motion and deliver. Protect approved work during revisions.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0 0 6 3 0 6Z" fill="#147565"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", Arial, sans-serif; fill: #142f35 }
+      .title { font-size: 32px; font-weight: 700 }
+      .node { fill: #fff; stroke: #becfd0; stroke-width: 1.5 }
+      .num { font-size: 17px; font-weight: 700; fill: #087160 }
+      .name { font-size: 23px; font-weight: 650 }
+      .note { font-size: 18px; fill: #3d545e }
+      .link { fill: none; stroke: #147565; stroke-width: 3; marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <rect width="1080" height="636" rx="8" fill="#f4f8f9"/>
+  <text class="title" x="36" y="54">From concept art to a VRM avatar</text>
+  <text class="num" x="1044" y="52" text-anchor="end">C++17 + CUDA</text>
+  <g class="link">
+    <path d="M344 150H382"/>
+    <path d="M698 150H736"/>
+    <path d="M894 220V292"/>
+    <path d="M736 362H698"/>
+    <path d="M382 362H344"/>
+    <path d="M186 432V468"/>
+    <path d="M344 538H382"/>
+    <path d="M698 538H736"/>
+  </g>
+  <g transform="translate(36 88)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">01</text>
+    <text class="name" x="20" y="67">Define the character</text>
+    <text class="note" x="20" y="98">Traits, colors, proportions</text>
+  </g>
+  <g transform="translate(390 88)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">02</text>
+    <text class="name" x="20" y="67">Approve eight views</text>
+    <text class="note" x="20" y="98">Four head and four body</text>
+  </g>
+  <g transform="translate(744 88)">
+    <rect fill="#dcf5ef" stroke="#147565" stroke-width="2" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">03A / FACE CHECK</text>
+    <text class="name" x="20" y="67">Test before hair</text>
+    <text class="note" x="20" y="98">Eyes, lids, lashes, jaw</text>
+  </g>
+  <path d="M777 212V256H731" fill="none" stroke="#b34536" stroke-width="2.5"/>
+  <rect x="716" y="249" width="14" height="14" rx="2" fill="#b34536"/>
+  <text x="696" y="262" text-anchor="end" style="font-size:18px;fill:#923329;font-weight:600">No pass? Stop, review the reference or correct the face, then retest.</text>
+  <text class="num" x="914" y="262">PASS</text>
+  <g transform="translate(744 300)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">03B</text>
+    <text class="name" x="20" y="67">Build hair and body</text>
+    <text class="note" x="20" y="98">Layers, clothing, clearance</text>
+  </g>
+  <g transform="translate(390 300)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">04</text>
+    <text class="name" x="20" y="67">Apply materials</text>
+    <text class="note" x="20" y="98">UVs, MToon and PBR</text>
+  </g>
+  <g transform="translate(36 300)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">05</text>
+    <text class="name" x="20" y="67">Rig the avatar</text>
+    <text class="note" x="20" y="98">Skinning and spring bones</text>
+  </g>
+  <g transform="translate(36 476)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">06</text>
+    <text class="name" x="20" y="67">Test expressions</text>
+    <text class="note" x="20" y="98">Blink, speech and gaze</text>
+  </g>
+  <g transform="translate(390 476)">
+    <rect width="300" height="124" rx="8" fill="#11594f"/>
+    <text class="num" x="20" y="31" style="fill:#9df4df">07 / MOTION QA</text>
+    <text class="name" x="20" y="67" style="fill:#fff">Validate and deliver</text>
+    <text class="note" x="20" y="98" style="fill:#fff">VRM 1.0, GLB, PNG</text>
+  </g>
+  <g transform="translate(744 476)">
+    <rect class="node" width="300" height="124" rx="8"/>
+    <text class="num" x="20" y="31">08 / AS NEEDED</text>
+    <text class="name" x="20" y="67">Revise selected parts</text>
+    <text class="note" x="20" y="98">Check against a snapshot</text>
+  </g>
+</svg>

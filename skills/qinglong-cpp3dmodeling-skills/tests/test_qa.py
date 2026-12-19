@@ -1,0 +1,378 @@
+"""Run from the skill root: python -B -m unittest discover -s tests -v"""
+
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from qa_lib.mesh_roles import (
+    REQUIRED_26_EA_MORPHS, REQUIRED_54_HUMANOID_BONES,
+    REQUIRED_CUSTOM_EXPRESSIONS, REQUIRED_PRESET_EXPRESSIONS,
+)
+from qa_lib.textures.uv_ops import load_glb_image_rgba
+from qa_lib.reports import diagnostic, report_path
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def cli(self, script, *args):
+        return subprocess.run(
+            [sys.executable, "-B", SCRIPTS / script, *args], cwd=self.root,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+
+
+class ReportPathTests(CliTest):
+    def test_workspace_relative_and_external_paths(self):
+        local = Path.cwd() / "build" / "qa" / "report.json"
+        self.assertEqual(report_path(local), "build/qa/report.json")
+        outside = Path.cwd().parent / "private" / "external image.png"
+        self.assertEqual(report_path(outside), outside.name)
+        self.assertEqual(diagnostic(ValueError(f"bad file '{outside}'")), "bad file 'external image.png'")
+
+    def test_missing_model_does_not_publish_host_directory(self):
+        model = self.root / "missing.vrm"
+        out = self.root / "audit.json"
+        result = self.cli("audit_avatar.py", model, "--json", out)
+        self.assertEqual(result.returncode, 2)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "ERROR")
+        for message in (result.stderr, *report["failures"]):
+            self.assertIn(model.name, message)
+            self.assertNotIn(str(self.root), message)
+            self.assertNotIn(self.root.as_posix(), message)
+
+
+class TexturePathTests(CliTest):
+    def setUp(self):
+        super().setUp()
+        self.assets = self.root / "model" / "textures"
+        self.assets.mkdir(parents=True)
+        self.texture = self.assets / "red swatch.png"
+        Image.new("RGBA", (2, 2), (255, 0, 0, 128)).save(self.texture)
+
+    def load(self, uri):
+        return load_glb_image_rgba({"images": [{"uri": uri}]}, b"", 0, self.assets.parent)
+
+    def test_in_scope_textures_and_embedded_data(self):
+        png = self.texture.read_bytes()
+        for uri in ("textures/red%20swatch.png", "textures/red swatch.png",
+                    "data:image/png;base64," + base64.b64encode(png).decode()):
+            self.assertEqual(self.load(uri)[1], png)
+        doc = {"images": [{"bufferView": 0}], "bufferViews": [{"byteLength": len(png)}]}
+        self.assertEqual(load_glb_image_rgba(doc, png, 0)[1], png)
+
+    def test_external_references_are_confined_to_the_model_directory(self):
+        outside = self.root / "other.png"
+        outside.write_bytes(self.texture.read_bytes())
+        for uri in ("../other.png", "%2e%2e/other.png", "..\\other.png", str(outside),
+                    outside.as_uri(), "https://example.invalid/texture.png"):
+            with self.subTest(uri=uri), self.assertRaises(ValueError):
+                self.load(uri)
+
+    def test_external_access_requires_an_explicit_texture_root(self):
+        model = self.assets.parent / "swatch.glb"
+        write_fixture(model, texture_uri="textures/red%20swatch.png")
+        args = ["--model", model, "--out-dir", self.root / "checks"]
+        denied = self.cli("check_textures.py", *args)
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn("--texture-root", denied.stderr)
+        allowed = self.cli("check_textures.py", *args, "--texture-root", self.assets.parent)
+        self.assertIn(allowed.returncode, (0, 1), allowed.stderr)
+        result = json.loads((self.root / "checks/texture_report.json").read_text())
+        info = result["model_forensics"]
+        self.assertEqual(info["model"], "model/swatch.glb")
+        if info["atlas_review_sheet"]:
+            self.assertTrue(info["atlas_review_sheet"].startswith("checks/"))
+            self.assertTrue((self.root / info["atlas_review_sheet"]).is_file())
+
+    def test_external_file_and_decoded_pixel_limits(self):
+        for limit in ("_MAX_EXTERNAL_BYTES", "_MAX_EXTERNAL_PIXELS"):
+            with self.subTest(limit=limit), patch("qa_lib.textures.uv_ops." + limit, 1):
+                with self.assertRaises(ValueError):
+                    self.load("textures/red%20swatch.png")
+
+    def test_link_cannot_expand_the_allowed_directory(self):
+        other = self.root / "sibling"
+        other.mkdir()
+        (other / "sample.png").write_bytes(self.texture.read_bytes())
+        link = self.assets / "linked"
+        if os.name == "nt" and shutil.which("node"):
+            # Junctions do not require Windows Developer Mode.
+            subprocess.run(["node", "-e", "require('node:fs').symlinkSync(process.argv[1],process.argv[2],'junction')",
+                            other, link], check=True, timeout=15)
+        else:
+            link.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.load("textures/linked/sample.png")
+
+
+class BatchTests(CliTest):
+    def setUp(self):
+        super().setUp()
+        for folder in ("views", "renders"):
+            (self.root / folder).mkdir()
+        self.args = ("--views-dir", "views", "--renders-dir", "renders", "--out-dir", "qa")
+
+    def image(self, folder, view):
+        image = Image.new("RGB", (256, 256), "white")
+        draw = ImageDraw.Draw(image)
+        if view.startswith("head"):
+            draw.ellipse((50, 15, 206, 237), fill="#493443")
+            draw.ellipse((64, 65, 192, 210), fill="#f7caaa")
+            for x in (87, 142):
+                draw.ellipse((x, 115, x + 22, 138), fill="#332233")
+        else:
+            draw.ellipse((110, 8, 146, 47), fill="#493443")
+            draw.rectangle((102, 43, 154, 134), fill="#305068")
+            draw.rectangle((14, 47, 242, 58), fill="#305068")
+            for x in (103, 132):
+                draw.rectangle((x, 127, x + 21, 243), fill="#564037")
+        image.save(self.root / folder / (view + ".png"))
+
+    def test_batch_never_passes_a_partial_set(self):
+        for folder in ("views", "renders"):
+            self.image(folder, "head_front")
+            self.image(folder, "body_front")
+        self.image("views", "head_left")
+        self.image("renders", "body_back")
+        for script, missing in (
+            ("check_silhouette.py", "head_left"),
+            ("check_face_likeness.py", "head_left"),
+            ("check_body_likeness.py", "head_back"),
+            ("check_textures.py", "body_back"),
+        ):
+            with self.subTest(script=script):
+                options = [] if script == "check_silhouette.py" else ["--allow-clay"]
+                result = self.cli(script, *self.args, *options)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(missing + ".png", result.stderr)
+                self.assertNotIn("PASS", result.stdout)
+
+    def test_silhouette_single_pair_and_full_batch(self):
+        self.image("views", "head_front")
+        self.image("renders", "head_front")
+        result = self.cli("check_silhouette.py", "--ref", "views/head_front.png",
+                          "--render", "renders/head_front.png", "--kind", "head")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        views = {k + "_" + side for k in ("head", "body") for side in ("front", "left", "right", "back")}
+        for name in views:
+            for folder in ("views", "renders"):
+                self.image(folder, name)
+        result = self.cli("check_silhouette.py", *self.args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((self.root / "qa/silhouette_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(report["views"]), views)
+
+        (self.root / "renders/head_left.png").unlink()
+        result = self.cli("check_silhouette.py", *self.args)
+        self.assertEqual(result.returncode, 2)
+        latest = json.loads((self.root / "qa/silhouette_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["status"], "ERROR")
+        self.assertNotIn("views", latest)
+
+    def test_incomplete_checks_invalidate_all_report_destinations(self):
+        for script, destinations, args in (
+            ("audit_avatar.py", ["audit.json"], ["missing.vrm", "--json", "audit.json"]),
+            ("check_topology.py", ["topo.json"], ["missing.glb", "--json", "topo.json"]),
+            ("check_silhouette.py", ["qa/silhouette_report.json", "extra.json", "other.json"],
+             [*self.args, "--json", "extra.json", "--out", "other.json"]),
+            ("check_face_likeness.py", ["qa/face_likeness_report.json", "face.json"],
+             [*self.args, "--json", "face.json"]),
+            ("check_body_likeness.py", ["qa/body_likeness_report.json", "body.json"],
+             [*self.args, "--json", "body.json"]),
+            ("check_textures.py", ["qa/texture_report.json"], self.args),
+            ("check_textures.py", ["custom.json"], [*self.args, "--json", "custom.json"]),
+        ):
+            with self.subTest(script=script, destinations=destinations):
+                for dest in destinations:
+                    f = self.root / dest
+                    f.parent.mkdir(exist_ok=True)
+                    f.write_text('{"status":"PASS","old":true}', encoding="utf-8")
+                result = self.cli(script, *args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                for dest in destinations:
+                    current = json.loads((self.root / dest).read_text(encoding="utf-8"))
+                    self.assertEqual(current["status"], "ERROR")
+                    self.assertTrue(current["failures"])
+                    self.assertNotIn("old", current)
+
+    def test_requested_details_must_be_present_and_evaluable(self):
+        for folder in ("views", "renders"):
+            for side in ("front", "left", "right", "back"):
+                self.image(folder, "body_" + side)
+        cfg = self.root / "config"
+        cfg.mkdir()
+        path = cfg / "garment_details.json"
+        for motifs in (None, [], [None], [{"box": []}], [{"view": "wrong", "box": [0, 0, 1, 1]}]):
+            with self.subTest(motifs=motifs):
+                if motifs is not None:
+                    path.write_text(json.dumps({"motifs": motifs}), encoding="utf-8")
+                options = [] if motifs == [] else ["--details", str(path)]
+                result = self.cli("check_textures.py", *self.args, *options)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                data = json.loads((self.root / "qa/texture_report.json").read_text())
+                self.assertEqual(data["status"], "ERROR")
+        path.write_text(json.dumps({"motifs": [
+            {"kind": "texture_motif", "view": "body_front", "box": [.46, .2, .54, .35]}
+        ]}), encoding="utf-8")
+        result = self.cli("check_textures.py", *self.args, "--allow-clay")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads((self.root / "qa/texture_report.json").read_text())
+        self.assertEqual(data["garment_motifs"]["motifs"][0]["status"], "SKIP_CLAY")
+        self.assertEqual(data["garment_motifs"]["details_manifest"], "config/garment_details.json")
+
+    def test_all_required_pairs_allow_complete_likeness_and_texture_batches(self):
+        for kind in ("head", "body"):
+            for side in ("front", "left", "right", "back"):
+                for folder in ("views", "renders"):
+                    self.image(folder, f"{kind}_{side}")
+        for script in ("check_face_likeness.py", "check_body_likeness.py", "check_textures.py"):
+            with self.subTest(script=script):
+                result = self.cli(script, *self.args, "--allow-clay")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+def write_fixture(path, *, weight=1.0, delta=0.01, swap=False, remap=False, secondary=False,
+                  texture_uri=None):
+    """Two small skinned triangles. Two nontrivial inverse binds cancel at rest."""
+    data = bytearray()
+    views, accessors = [], []
+
+    def accessor(values, kind, dtype="<f4"):
+        a = np.asarray(values, dtype=dtype)
+        views.append({"buffer": 0, "byteOffset": len(data), "byteLength": a.nbytes})
+        data.extend(a.tobytes())
+        accessors.append({"bufferView": len(views) - 1, "type": kind,
+                          "componentType": 5126 if dtype == "<f4" else 5123, "count": len(a)})
+        return len(accessors) - 1
+
+    bones = sorted(REQUIRED_54_HUMANOID_BONES)
+    nodes = [{"name": b} for b in bones]
+    joint_ids = [bones.index("hips"), bones.index("head")]
+    matrices = np.stack([np.eye(4), np.eye(4)])
+    for i, joint in enumerate(joint_ids):
+        nodes[joint]["translation"] = [0, i + 0.5, 0]
+        matrices[i, 3, 1] = -(i + 0.5)
+    if swap:
+        joint_ids.reverse()
+        matrices = matrices[::-1]
+    skin = {"joints": joint_ids, "inverseBindMatrices": accessor(matrices, "MAT4")}
+    attrs = {
+        "NORMAL": accessor([[0, 0, 1]] * 3, "VEC3"),
+        "TEXCOORD_0": accessor([[0, 0], [1, 0], [0, 1]], "VEC2"),
+    }
+    for group in range(2 if secondary else 1):
+        active = group == int(secondary)
+        attrs[f"JOINTS_{group}"] = accessor([[int(remap and active), 0, 0, 0]] * 3, "VEC4", "<u2")
+        attrs[f"WEIGHTS_{group}"] = accessor([[int(active), 0, 0, 0]] * 3, "VEC4")
+    meshes = []
+    morphs = sorted(REQUIRED_26_EA_MORPHS)
+    for name, y in (("Body", 0), ("Face", 1.4)):
+        pos = accessor([[0, y, 0], [0.2, y, 0], [0, y + 0.2, 0]], "VEC3")
+        prim = {"material": 0, "attributes": dict(attrs, POSITION=pos)}
+        mesh = {"name": name, "primitives": [prim]}
+        if name == "Face":
+            displacement = accessor([[0, delta, 0]] * 3, "VEC3")
+            prim["targets"] = [{"POSITION": displacement}] * len(morphs)
+            mesh["extras"] = {"targetNames": morphs}
+        nodes.append({"name": name, "mesh": len(meshes), "skin": 0})
+        meshes.append(mesh)
+    expression = {"morphTargetBinds": [{"node": len(nodes) - 1, "index": 0, "weight": weight}],
+                  "overrideBlink": "block", "overrideLookAt": "block", "overrideMouth": "block"}
+    vrm = {
+        "specVersion": "1.0", "lookAt": {"type": "bone"},
+        "meta": {"name": "test", "authors": ["test"], "licenseUrl": "https://vrm.dev/licenses/1.0/"},
+        "humanoid": {"humanBones": {b: {"node": i} for i, b in enumerate(bones)}},
+        "expressions": {"preset": {e: expression for e in REQUIRED_PRESET_EXPRESSIONS},
+                        "custom": {e: expression for e in REQUIRED_CUSTOM_EXPRESSIONS}},
+    }
+    doc = {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}],
+        "nodes": nodes, "skins": [skin], "meshes": meshes,
+        "buffers": [{"byteLength": len(data)}], "bufferViews": views, "accessors": accessors,
+        "materials": [{"extensions": {"VRMC_materials_mtoon": {"specVersion": "1.0"}}}],
+        "extensionsUsed": ["VRMC_vrm", "VRMC_materials_mtoon"], "extensions": {"VRMC_vrm": vrm},
+    }
+    if texture_uri:
+        doc["images"] = [{"uri": texture_uri}]
+        doc["textures"] = [{"source": 0}]
+        doc["materials"][0]["pbrMetallicRoughness"] = {"baseColorTexture": {"index": 0}}
+    header = json.dumps(doc, sort_keys=True).encode()
+    header += b" " * (-len(header) % 4)
+    path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(header) + len(data), len(header), b"JSON")
+                     + header + struct.pack("<I4s", len(data), b"BIN\0") + data)
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node.js")
+class OfflinePreviewTests(CliTest):
+    def test_reject_model_as_html_destination_before_bundling(self):
+        model = self.root / "sample.vrm"
+        write_fixture(model)
+        original = model.read_bytes()
+        alias = self.root / "alias.html"
+        os.link(model, alias)
+        for output in ("sample.vrm", "./sample.vrm", "alias.html", "different.glb"):
+            with self.subTest(output=output):
+                run = subprocess.run(["node", SCRIPTS / "build_preview.mjs", "sample.vrm", output],
+                                     cwd=self.root, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("HTML destination", run.stderr)
+                self.assertEqual(model.read_bytes(), original)
+                self.assertTrue(alias.samefile(model))
+                self.assertEqual(set(self.root.iterdir()), {model, alias})
+
+
+class PreservationTests(CliTest):
+    def audit(self, stage=7, scope=None, secondary=False, **changes):
+        write_fixture(self.root / "prev.vrm", secondary=secondary)
+        write_fixture(self.root / "next.vrm", secondary=secondary, **changes)
+        options = ["--preserve-scope", scope] if scope else []
+        result = self.cli("audit_avatar.py", "next.vrm", "--stage", str(stage), "--anatomy-mode", "culled",
+                          "--preserve-from", "prev.vrm", "--json", "audit.json", *options)
+        self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+        report = json.loads((self.root / "audit.json").read_text(encoding="utf-8"))
+        self.assertFalse([f for f in report["failures"] if not f.startswith("[PRESERVATION:")], report["failures"])
+        self.assertEqual(result.returncode, int(bool(report["preservation_diffs"])))
+        return report["preservation_diffs"]
+
+    def test_release_rejects_binding_change(self):
+        self.assertTrue(self.audit(weight=0.5))
+
+    def test_release_rejects_face_morph_change(self):
+        self.assertTrue(self.audit(delta=0.03))
+
+    def test_stage6_and_explicit_expression_edits_still_allowed(self):
+        self.assertFalse(self.audit(stage=6, weight=0.5, delta=0.03))
+        self.assertFalse(self.audit(scope="non-face", weight=0.5, delta=0.03))
+        self.assertFalse(self.audit())
+
+    def test_joint_table_swap_changes_the_bound_bone(self):
+        for secondary in (False, True):
+            with self.subTest(secondary=secondary):
+                self.assertTrue(self.audit(secondary=secondary, swap=True))
+
+    def test_consistent_slot_remap_preserves_binding(self):
+        for secondary in (False, True):
+            with self.subTest(secondary=secondary):
+                self.assertFalse(self.audit(secondary=secondary, swap=True, remap=True))
+
+    def test_rebinding_without_palette_swap_is_still_detected(self):
+        self.assertTrue(self.audit(stage=6, remap=True))

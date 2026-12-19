@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>qinglong-CPP3Dmodeling-skills</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/dist/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img src="/favicon.svg" width="31" height="32" alt="">
+    <div><h1>qinglong-CPP3Dmodeling-skills</h1>
+      <div class="credits"><a href="https://github.com/sdbds" target="_blank" rel="noopener noreferrer">Qing Long</a>
+        <a href="https://github.com/sdbds/qinglong-CPP3Dmodeling-skills" target="_blank" rel="noopener noreferrer" title="github.com/sdbds/qinglong-CPP3Dmodeling-skills"><span class="repoURL">github.com/sdbds/qinglong-CPP3Dmodeling-skills</span><span class="repoShort">GitHub</span> ↗</a></div>
+    </div>
+  </div>
+  <div class="project"><i data-i="folder"></i><span id="project"></span></div>
+  <nav aria-label="审阅模式">
+    <button data-tab="live" aria-pressed="true"><i data-i="box"></i>实时预览</button>
+    <button data-tab="qa"><i data-i="playBox"></i>QA 演示</button>
+    <button data-tab="compare"><i data-i="split"></i>版本对比</button>
+  </nav>
+  <div class="connection"><span id="connection" data-state="wait" role="status">连接中</span>
+    <label class="locale"><i data-i="languages"></i><select id="language" aria-label="语言">
+      <option lang="zh" value="zh">中文</option><option lang="ja" value="ja">日本語</option><option lang="en" value="en">English</option><option lang="ko" value="ko">한국어</option>
+    </select></label>
+    <button id="refresh" title="重新读取项目"><i data-i="refresh"></i></button>
+    <button id="fullscreen" title="全屏"><i data-i="expand"></i></button>
+  </div>
+</header>
+<div class="mobileBar">
+  <button data-drawer="left"><i data-i="layers"></i><span id="mobileStage">制作阶段</span><i data-i="down"></i></button>
+  <button data-drawer="right"><i data-i="checklist"></i>质量检查<i data-i="down"></i></button>
+</div>
+<main>
+  <div id="backdrop" hidden></div>
+  <aside id="left" aria-label="版本选择">
+    <h2>制作阶段<button class="dismiss" title="关闭侧栏"><i data-i="close"></i></button></h2>
+    <div id="stages"></div>
+    <section class="versions">
+      <div class="row"><h3>浏览版本</h3><button id="follow" title="跟随项目当前阶段"><i data-i="radio"></i>跟随</button></div>
+      <div class="select"><select id="version" aria-label="浏览版本"></select><i data-i="down"></i></div>
+    </section>
+    <section class="models">
+      <h3>模型文件</h3>
+      <div id="models"></div>
+    </section>
+    <section class="inspector" id="inspector">
+      <h3>模型信息</h3><dl id="stats"></dl>
+    </section>
+  </aside>
+  <section class="canvasArea" aria-label="模型视口">
+    <div id="workspace">
+      <div id="viewA" class="surface"><canvas id="canvasA" aria-label="当前模型"></canvas></div>
+      <div id="viewB" class="surface" hidden><canvas id="canvasB" aria-label="对照模型"></canvas></div>
+      <input id="divider" type="range" min="0" max="100" value="50" aria-label="对照分界线" hidden>
+      <div id="seam" hidden><i data-i="arrows"></i></div>
+      <div class="compareLabels" hidden><span id="labelB"></span><span id="labelA"></span></div>
+      <div id="loading" class="loading">正在读取项目</div>
+      <div id="empty" hidden></div>
+      <div id="evidence" hidden></div>
+    </div>
+    <div id="viewTools" class="viewTools">
+      <div class="seg tool">
+        <button data-mode="toon" aria-pressed="true">MToon</button><button data-mode="pbr">PBR</button>
+      </div>
+      <div class="tool controls">
+        <button id="wire" title="网格线框"><i data-i="wire"></i></button>
+        <button id="bones" title="骨骼"><i data-i="bone"></i></button>
+        <button id="hair" title="头发分段"><i data-i="layers"></i></button>
+        <button id="light" title="主光方向"><i data-i="sun"></i></button>
+      </div>
+      <div id="hairMenu" class="menu" hidden></div>
+      <div id="lightMenu" class="menu" hidden><label for="angle">主光方向</label><input id="angle" type="range" min="-180" max="180" value="-28"><output id="degree">-28°</output></div>
+    </div>
+    <div id="cameraTools" class="tool">
+      <div class="seg">
+        <button data-shot="body" aria-pressed="true"><i data-i="body"></i>全身</button>
+        <button data-shot="face"><i data-i="face"></i>面部</button>
+        <button data-shot="costume"><i data-i="shirt"></i>服饰</button>
+        <button data-shot="shoes"><i data-i="foot"></i>鞋履</button>
+      </div>
+      <button id="spin" title="自动旋转"><i data-i="orbit"></i></button>
+      <button id="reset" title="重置视角、灯光和显示"><i data-i="reset"></i></button>
+    </div>
+    <div id="compareTools" hidden>
+      <label for="compareVersion">对照</label>
+      <div class="select"><select id="compareVersion"></select><i data-i="down"></i></div>
+      <div class="seg">
+        <button id="side" title="左右分屏" aria-pressed="true"><i data-i="split"></i></button>
+        <button id="wipe" title="滑动对照"><i data-i="wipe"></i></button>
+      </div>
+    </div>
+    <div id="qaHeader" hidden>
+      <div class="qaChooser">
+        <button id="prevItem" title="上一检查项"><i data-i="back"></i></button>
+        <button id="qaList"><span id="qaTitle"></span><i data-i="down"></i></button>
+        <button id="nextItem" title="下一检查项"><i data-i="forward"></i></button>
+      </div>
+      <span id="typeLabel"></span>
+      <div id="comparisonModes" class="seg" role="group" aria-label="参考与渲染对照方式" hidden>
+        <button id="fadeMode" aria-pressed="true" title="参考图渐变为渲染图"><i data-i="layers"></i>渐变</button>
+        <button id="wipeMode" aria-pressed="false" title="滑块对照"><i data-i="wipe"></i>滑块</button>
+      </div>
+    </div>
+    <section id="player" hidden>
+      <div class="row"><b id="step"></b><span id="clock"></span></div>
+      <p id="stepDescription"></p>
+      <div class="transport">
+        <button id="prev" title="上一步"><i data-i="prev"></i></button>
+        <button id="play" title="播放"><i data-i="play"></i></button>
+        <button id="next" title="下一步"><i data-i="next"></i></button>
+        <input id="seek" aria-label="播放进度" type="range" min="0" value="0" max="1" step="0.001">
+        <select id="speed" aria-label="播放速度"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+        <button id="loop" title="循环播放"><i data-i="loop"></i></button>
+      </div>
+    </section>
+    <output id="notice" aria-live="polite" hidden></output>
+  </section>
+  <aside id="right" aria-label="质量检查">
+    <h2><i data-i="checklist"></i>质量检查<span id="gateStatus"></span><button class="dismiss" title="关闭侧栏"><i data-i="close"></i></button></h2>
+    <div id="qualityNote" hidden></div>
+    <div id="report"></div>
+  </aside>
+</main>
+<footer>
+  <span id="fileLabel"></span><span id="fileSize"></span>
+  <span id="verification"></span><span class="readonly"><i data-i="lock"></i>只读</span>
+</footer>
+<dialog id="dialog"><div class="row"><h2 id="dialogTitle"></h2><button title="关闭" id="closeDialog"><i data-i="close"></i></button></div><div id="dialogContent"></div></dialog>
+<noscript>请启用 JavaScript。 / JavaScript を有効にしてください。 / Enable JavaScript. / JavaScript를 활성화하세요.</noscript>
+</body></html>
