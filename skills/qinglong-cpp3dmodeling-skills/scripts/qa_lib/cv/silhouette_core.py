@@ -2,10 +2,12 @@
 
 import math
 import os
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from .face_anchors import _extract_view_anchors, load_face_anchors, load_head_calibration
 from .fg_extract import extract_fg_mask
 from .image_ops import resample_array, row_bounds_vectorized
 from .silhouette_bands import (  # noqa: F401
@@ -147,6 +149,74 @@ def compute_adaptive_grid_width(ref_raw, ren_raw, kind, is_side_view=False):
     return base_w
 
 
+def _portrait_landmarks(ref_path, ren_path, view, shape, ref_bounds):
+    """Only pair a traced reference with the exact orthographic render it was measured against."""
+    anchors_file = Path(ref_path).parent.parent / "config/face_anchors.json"
+    if not anchors_file.is_file():
+        return None
+    camera = load_head_calibration(ren_path, view)
+    if camera is None:
+        return None
+    try:
+        anchors = load_face_anchors(anchors_file)
+        trace = _extract_view_anchors(anchors, view)
+        mirror = view == "head_back" and not (trace and trace.get("chin_xy"))
+        if mirror:
+            # The back has no visible chin; transfer only on a registered turnaround.
+            front = Path(ref_path).with_name("head_front.png")
+            with Image.open(front) as image:
+                if image.size != shape[::-1]:
+                    return None
+            trace = _extract_view_anchors(anchors, "head_front")
+        if not trace or not trace.get("crown_xy") or not trace.get("chin_xy"):
+            return None
+        cx, cy = map(float, trace["chin_xy"])
+        crown = float(trace["crown_xy"][1])
+        if not (0 < cx < 1 and 0 <= crown < cy < 1):
+            return None
+        if mirror:
+            front_mask = extract_foreground_mask(front, detect_interior_pockets=False)
+            fy0, fy1, _ = crop_to_vertical_bounds(front_mask, kind="head")
+            if max(abs(fy0 - ref_bounds[0]), abs(fy1 - ref_bounds[1])) > 0.05 * (cy - crown) * shape[0]:
+                return None
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return (1 - cx if mirror else cx), cy, crown, *camera
+
+
+def _long_portrait(ref, ren, ref_bounds, ren_bounds, landmarks, head_mm):
+    """Put both complete silhouettes on one metric canvas, with the chin as origin."""
+    cx, cy, crown, mx, my, span = landmarks
+    rh, rw = ref.shape
+    mh, mw = ren.shape
+    ry0, ry1 = ref_bounds
+    my0, my1 = ren_bounds
+    head_px = (cy - crown) * rh
+    # Keep the established framing for short cuts and ordinary bust crops.
+    if head_px < 10 or not ry0 <= cy * rh <= ry1 or ry1 - cy * rh < 0.35 * head_px:
+        return None
+    ref_mm, ren_mm = head_mm / head_px, span / mh
+    rx, ry, mx, my = cx * rw, cy * rh, mx * mw, my * mh
+    above = max(head_mm, (ry - ry0) * ref_mm, (my - my0) * ren_mm)
+    below = max((ry1 + 1 - ry) * ref_mm, (my1 + 1 - my) * ren_mm)
+    half_width = 0.0
+    for mask, x, pitch in ((ref, rx, ref_mm), (ren, mx, ren_mm)):
+        cols = np.flatnonzero(mask.any(axis=0))
+        if cols.size == 0:
+            return None
+        half_width = max(half_width, (x - cols[0]) * pitch, (cols[-1] + 1 - x) * pitch)
+    pitch = max((above + below) / GRID_H, 2 * half_width / 1536)
+    width = min(1536, max(GRID_W, 16 * math.ceil(2 * half_width / pitch / 16)))
+    chin = above / pitch
+    calibration = {"chin_row": chin, "crown_row": chin - head_mm / pitch, "mm_per_px": pitch}
+
+    def place(mask, x, y, source_pitch):
+        return resample_array(mask, y, source_pitch / pitch, x, GRID_H, width,
+                              y_dst=chin, fill_val=False, interp="nearest").astype(bool)
+
+    return place(ref, rx, ry, ref_mm), place(ren, mx, my, ren_mm), calibration
+
+
 def _precompute_edge_geometry(ref_m, ren_m, physical_height_mm, view_name="", kind="body", pose="auto", head_frac_hint=None):
     """Precompute conflict-independent row bounds, head_frac, and arm/cliff masks for reuse across conflict passes."""
     h, _ = ref_m.shape
@@ -176,7 +246,7 @@ def _precompute_edge_geometry(ref_m, ren_m, physical_height_mm, view_name="", ki
     }
 
 
-def horizontal_edge_errors_mm(ref_m, ren_m, physical_height_mm, view_name="", kind="body", conflicts=None, pose="auto", head_frac_hint=None, _precomputed=None):
+def horizontal_edge_errors_mm(ref_m, ren_m, physical_height_mm, view_name="", kind="body", conflicts=None, pose="auto", head_frac_hint=None, _precomputed=None, calibration=None):
     h, w = ref_m.shape
     mm_per_px = physical_height_mm / float(h)
     row_errs = np.full(h, np.nan, dtype=np.float64)
@@ -447,6 +517,11 @@ def horizontal_edge_errors_mm(ref_m, ren_m, physical_height_mm, view_name="", ki
 
     # Per-band metrics (exempt whole band cleanly when >=60% of its rows are arm/cliff/shoulder/conflict-exempted)
     bands_def = HEAD_BANDS if kind == "head" else build_adaptive_body_bands(head_frac)
+    if calibration:
+        crown = calibration["crown_row"] / h
+        chin = calibration["chin_row"] / h
+        cuts = [0.0] + [crown + f * (chin - crown) for _, f, _ in HEAD_BANDS[1:4]] + [chin, 1.0]
+        bands_def = [(name, lo, hi) for (name, _, _), lo, hi in zip(HEAD_BANDS, cuts, cuts[1:])]
     band_stats = []
     exempt_any_row = arm_dil | cliff_rows | shoulder_rows | both_ex
     for bname, f0, f1 in bands_def:
@@ -481,7 +556,10 @@ def horizontal_edge_errors_mm(ref_m, ren_m, physical_height_mm, view_name="", ki
             })
 
     valid_iou = np.ones((h, w), dtype=bool)
-    if is_front_back_body or (kind == "head" and any(k in view_name.lower() for k in ("front", "back"))):
+    if calibration:
+        # A missing/extra length of hair has no paired edge, but still contributes to IoU.
+        valid_iou &= ~shoulder_rows[:, None]
+    elif is_front_back_body or (kind == "head" and any(k in view_name.lower() for k in ("front", "back"))):
         valid_iou &= core_mask[:, None]
     if np.any(arm_strip_iou_mask):
         valid_iou &= (~arm_strip_iou_mask)
@@ -545,24 +623,31 @@ def compare_pair(ref_path, ren_path, kind, physical_height_mm, view_name, out_di
     ren_raw = extract_foreground_mask(ren_path, detect_interior_pockets=use_pockets)
     ry0, ry1, rcx = crop_to_vertical_bounds(ref_raw, kind=kind, is_side_view=is_side_view)
     my0, my1, mcx = crop_to_vertical_bounds(ren_raw, kind=kind, is_side_view=is_side_view)
-    grid_w = compute_adaptive_grid_width(ref_raw, ren_raw, kind, is_side_view=is_side_view)
-    ref_m = resample_mask_aligned(ref_raw, ry0, ry1, rcx, out_h=GRID_H, out_w=grid_w)
-    ren_m = resample_mask_aligned(ren_raw, my0, my1, mcx, out_h=GRID_H, out_w=grid_w)
-    if conflicts:
-        pre = _precompute_edge_geometry(
-            ref_m, ren_m, physical_height_mm, view_name=view_name, kind=kind, pose=pose, head_frac_hint=head_frac_hint
-        )
-        raw_stats = horizontal_edge_errors_mm(
-            ref_m, ren_m, physical_height_mm, view_name=view_name, kind=kind, pose=pose, head_frac_hint=head_frac_hint, _precomputed=pre
-        )
-        stats = horizontal_edge_errors_mm(
-            ref_m, ren_m, physical_height_mm, view_name=view_name, kind=kind, conflicts=conflicts, pose=pose, head_frac_hint=head_frac_hint, _precomputed=pre
-        )
-        stats["raw_unmasked"] = raw_stats
-        stats["conflicts_applied"] = conflicts
+    portrait = None
+    if kind == "head":
+        landmarks = _portrait_landmarks(ref_path, ren_path, view_name, ref_raw.shape, (ry0, ry1))
+        if landmarks:
+            portrait = _long_portrait(ref_raw, ren_raw, (ry0, ry1), (my0, my1), landmarks, physical_height_mm)
+    calibration = None
+    if portrait is not None:
+        ref_m, ren_m, calibration = portrait
+        physical_height_mm = calibration["mm_per_px"] * GRID_H
     else:
-        stats = horizontal_edge_errors_mm(ref_m, ren_m, physical_height_mm, view_name=view_name, kind=kind, pose=pose, head_frac_hint=head_frac_hint)
-    stats["grid_width_px"] = grid_w
+        grid_w = compute_adaptive_grid_width(ref_raw, ren_raw, kind, is_side_view=is_side_view)
+        ref_m = resample_mask_aligned(ref_raw, ry0, ry1, rcx, out_h=GRID_H, out_w=grid_w)
+        ren_m = resample_mask_aligned(ren_raw, my0, my1, mcx, out_h=GRID_H, out_w=grid_w)
+    options = dict(view_name=view_name, kind=kind, pose=pose, head_frac_hint=head_frac_hint)
+    if conflicts:
+        options["_precomputed"] = _precompute_edge_geometry(ref_m, ren_m, physical_height_mm, **options)
+    stats = horizontal_edge_errors_mm(ref_m, ren_m, physical_height_mm,
+                                      conflicts=conflicts, calibration=calibration, **options)
+    if conflicts:
+        stats["raw_unmasked"] = horizontal_edge_errors_mm(
+            ref_m, ren_m, physical_height_mm, calibration=calibration, **options)
+        stats["conflicts_applied"] = conflicts
+    if calibration:
+        stats["calibration"] = calibration
+    stats["grid_width_px"] = ref_m.shape[1]
     if out_diff:
         os.makedirs(os.path.dirname(os.path.abspath(out_diff)), exist_ok=True)
         save_diff_heatmap(ref_m, ren_m, out_diff, conflicts=conflicts)

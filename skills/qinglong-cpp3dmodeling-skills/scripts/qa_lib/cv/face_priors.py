@@ -155,6 +155,8 @@ def project_model(gltf, binary, head_m, chin_mm, target):
         lash = [[int(x),float(np.median(ly[np.abs(lx-x)<=1]))] for x in ends]
         out[side] = dict(mask=visible,lash=lash)
     for name,row in target['rows'].items():
+        if not (0 <= row < SIZE):
+            raise ValueError('Face slice missing or clipped: '+name)
         xs = np.flatnonzero(out['skin'][row])
         if not len(xs) or xs[0]==0 or xs[-1]==SIZE-1:
             raise ValueError('Face slice missing or clipped: '+name)

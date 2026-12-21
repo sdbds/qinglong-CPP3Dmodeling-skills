@@ -72,8 +72,7 @@ class CpuTests(unittest.TestCase):
         self.run_tool(CPU, "--stage", "3", expect=1)
         self.assertEqual(json.loads(measured.read_text())["staticIntersections"], 3)
 
-    @unittest.skipUnless(NATIVE, "requires a C++17 toolchain")
-    def test_clay_bake_and_dual_export(self):
+    def _build_stage3_and_stage4(self):
         build = self.work / "build"
         self.run_tool(CPU, "--stage", "3", "--", "clay")
         self.assertEqual((build / "stage3_assembled.glb").read_bytes()[:4], b"glTF")
@@ -84,6 +83,11 @@ class CpuTests(unittest.TestCase):
         main = self.work / "src/main.cpp"
         main.write_text("#define BAKE_TEST\n" + main.read_text(), encoding="utf-8")
         self.run_tool(CPU, "--stage", "4", "--", "bake")
+        return build
+
+    @unittest.skipUnless(NATIVE, "requires a C++17 toolchain")
+    def test_clay_bake_and_dual_export(self):
+        build = self._build_stage3_and_stage4()
         for stage in (3, 4):
             folder = build / "qa" / f"stage{stage}"
             skipped = json.loads((folder / "clearance.json").read_text())
@@ -105,36 +109,38 @@ class CpuTests(unittest.TestCase):
             self.assertTrue(doc["images"])
             self.assertEqual("VRMC_vrm" in doc.get("extensionsUsed", []), ext == "vrm")
 
+    @unittest.skipUnless(NATIVE and os.environ.get("AVATAR_HEADLESS_TOOLS"),
+                         "requires a C++17 toolchain and AVATAR_HEADLESS_TOOLS")
+    def test_headless_verify_and_offline_preview(self):
         # Optional end-to-end check against an explicitly prepared production tools folder.
-        tools = os.environ.get("AVATAR_HEADLESS_TOOLS")
-        if tools:
-            tools = Path(tools).resolve()
-            for stage, mode, ext in ((3, "clay", "glb"), (4, "stage4", "vrm")):
-                out = build / "qa" / f"stage{stage}"
-                model = build / f"stage{stage}_assembled.{ext}"
-                subprocess.run(["node", tools / "verify_avatar.mjs", model, "--mode", mode,
-                                "--out", out, "--channel", "chromium", "--software"],
-                               cwd=self.work, check=True, timeout=300)
-                report = json.loads((out / "verify_report.json").read_text(encoding="utf-8"))
-                self.assertTrue(report["ok"])
-                self.assertIn("swiftshader", report["softwareRenderer"].lower())
-                self.assertFalse(report["gltfValidator"]["skipped"])
-                self.assertEqual(report["gltfValidator"]["reportPath"],
-                                 (out / "gltf_validator.json").relative_to(self.work).as_posix())
-                images = list(out.glob("*.png"))
-                self.assertTrue(images)
-                for picture in images:
-                    with Image.open(picture) as image:
-                        self.assertGreater(max(ImageStat.Stat(image.convert("RGB")).stddev), 1)
-            subprocess.run(["node", tools / "build_preview.mjs", model, "views/offline.html"],
-                           cwd=self.work, check=True, timeout=60)
-            offline = (self.work / "views/offline.html").read_text(encoding="utf-8")
-            self.assertNotIn(self.work.as_posix(), offline)
-            self.assertNotIn(tools.as_posix(), offline)
-            # A file in place of the output directory must not expose a host stack trace.
-            blocked = subprocess.run(["node", tools / "verify_avatar.mjs", model, "--out", model],
-                                     cwd=self.work, text=True, capture_output=True, timeout=30)
-            self.assertEqual(blocked.returncode, 1)
-            self.assertIn(model.name, blocked.stderr)
-            self.assertNotIn(str(self.work), blocked.stderr)
-            self.assertNotIn(tools.as_posix(), blocked.stderr)
+        build = self._build_stage3_and_stage4()
+        tools = Path(os.environ["AVATAR_HEADLESS_TOOLS"]).resolve()
+        for stage, mode, ext in ((3, "clay", "glb"), (4, "stage4", "vrm")):
+            out = build / "qa" / f"stage{stage}"
+            model = build / f"stage{stage}_assembled.{ext}"
+            subprocess.run(["node", tools / "verify_avatar.mjs", model, "--mode", mode,
+                            "--out", out, "--channel", "chromium", "--software"],
+                           cwd=self.work, check=True, timeout=300)
+            report = json.loads((out / "verify_report.json").read_text(encoding="utf-8"))
+            self.assertTrue(report["ok"])
+            self.assertIn("swiftshader", report["softwareRenderer"].lower())
+            self.assertFalse(report["gltfValidator"]["skipped"])
+            self.assertEqual(report["gltfValidator"]["reportPath"],
+                             (out / "gltf_validator.json").relative_to(self.work).as_posix())
+            images = list(out.glob("*.png"))
+            self.assertTrue(images)
+            for picture in images:
+                with Image.open(picture) as image:
+                    self.assertGreater(max(ImageStat.Stat(image.convert("RGB")).stddev), 1)
+        subprocess.run(["node", tools / "build_preview.mjs", model, "views/offline.html"],
+                       cwd=self.work, check=True, timeout=60)
+        offline = (self.work / "views/offline.html").read_text(encoding="utf-8")
+        self.assertNotIn(self.work.as_posix(), offline)
+        self.assertNotIn(tools.as_posix(), offline)
+        # A file in place of the output directory must not expose a host stack trace.
+        blocked = subprocess.run(["node", tools / "verify_avatar.mjs", model, "--out", model],
+                                 cwd=self.work, text=True, capture_output=True, timeout=30)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn(model.name, blocked.stderr)
+        self.assertNotIn(str(self.work), blocked.stderr)
+        self.assertNotIn(tools.as_posix(), blocked.stderr)

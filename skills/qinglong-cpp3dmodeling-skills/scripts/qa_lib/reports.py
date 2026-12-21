@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import sys
 import tempfile
+import time
 
 
 def report_path(value):
@@ -38,7 +39,14 @@ def write_json(path, payload, *, ensure_ascii=True):
     try:
         with tmp:
             json.dump(payload, tmp, indent=2, allow_nan=False, ensure_ascii=ensure_ascii)
-        os.replace(tmp.name, path)
+        for attempt in range(8):
+            try:
+                os.replace(tmp.name, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.02 + 0.005 * attempt)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
@@ -66,7 +74,7 @@ def report_outputs(*paths, inputs=(), ensure_ascii=True):
         yield publish
     except BaseException as exc:
         # A completed check can exit 1 for a genuine FAIL. Keep that verdict.
-        if not committed:
+        if not committed and not (isinstance(exc, SystemExit) and exc.code in (None, 0)):
             cause = exc.__context__ if isinstance(exc, SystemExit) else exc
             message = diagnostic(cause) if cause else "Check did not complete; see the command output."
             publish({"status": "ERROR", "failures": [message], "warnings": []})

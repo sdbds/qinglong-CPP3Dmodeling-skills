@@ -473,8 +473,11 @@ def _expand_wrapped_tris(u_raw, v_raw, wrap_s, wrap_t):
     cu_norm = u_norm[cross] if u_norm is not None else None
     cv_norm = v_norm[cross] if v_norm is not None else None
 
-    max_du = int(nu_c.max())
-    max_dv = int(nv_c.max())
+    _MAX_UV_TILES_PER_AXIS = 4
+    nu_c = np.clip(nu_c, 1, _MAX_UV_TILES_PER_AXIS)
+    nv_c = np.clip(nv_c, 1, _MAX_UV_TILES_PER_AXIS)
+    max_du = min(_MAX_UV_TILES_PER_AXIS, int(nu_c.max()))
+    max_dv = min(_MAX_UV_TILES_PER_AXIS, int(nv_c.max()))
     for du in range(max_du):
         for dv in range(max_dv):
             sel = (du < nu_c) & (dv < nv_c)

@@ -156,7 +156,8 @@ def _resample_front_aligned(raw_pack, anchor_raw, iso_scale, y_dst=CROWN_Y_DST):
     }
 
 
-def crown_chin_align_front(rgb_raw, fg_raw, mask_raw=None, allow_hw_trim=True, ref_d=None, ref_prior=None):
+def crown_chin_align_front(rgb_raw, fg_raw, mask_raw=None, allow_hw_trim=True, ref_d=None, ref_prior=None,
+                           calibration=None):
     """Segment in coarse space to find exact skull crown_y, chin_y, face_cx, then resample isotropically."""
     if ref_d is not None and mask_raw is not None and not ref_d.get("trimmed_hw", False):
         allow_hw_trim = False
@@ -183,6 +184,11 @@ def crown_chin_align_front(rgb_raw, fg_raw, mask_raw=None, allow_hw_trim=True, r
     crown_raw = float(y0_c) + crown_y_c / scale_c
     crown_no_trim_raw = float(y0_c) + crown_no_trim_c / scale_c
     chin_raw = float(y0_c) + seg_c["chin_y"] / scale_c
+    if calibration is not None and ref_d is not None and seg_c["used_semantic_mask"]:
+        # Orthographic projection uses pixel edges; the CV grid uses pixel centers.
+        projected = calibration[1] * rgb_raw.shape[0] - 0.5
+        if projected > crown_raw + 10:
+            chin_raw = projected
     eye_boxes_c = []
     if ref_prior and ref_prior.get("anchors") and ref_prior["anchors"].get("eye_boxes"):
         oh_r, ow_r = rgb_raw.shape[:2]

@@ -133,7 +133,7 @@ def _run(ap, args, out_dir, publish):
         try:
             conflicts_by_view = load_reference_conflicts(args.conflicts)
         except Exception as exc:
-            print(f"ERROR: Invalid --conflicts specification ({report_path(args.conflicts)}): {diagnostic(exc)}")
+            print(f"ERROR: Invalid --conflicts specification ({report_path(args.conflicts)}): {diagnostic(exc)}", file=sys.stderr)
             sys.exit(2)
 
     all_results = {}

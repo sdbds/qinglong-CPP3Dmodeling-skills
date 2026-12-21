@@ -28,7 +28,10 @@ def build(stage, binary):
         files.append("src/export_vrm.cpp")
         if stage == 4 or (src / "bake.cpp").is_file():
             files.append("src/bake.cpp")
-    for name in files:
+    check_files = list(files)
+    if stage >= 4:
+        check_files.append("src/third_party/mikktspace.c")
+    for name in check_files:
         if not Path(name).is_file():
             raise SystemExit(f"Missing {name}; provide the character's C++17 driver first.")
 
@@ -37,7 +40,7 @@ def build(stage, binary):
             if stage >= 4:
                 files.append("src/third_party/mikktspace.c")
             cmd = ["cl", "/nologo", "/std:c++17", "/EHsc", "/O2", "/utf-8",
-                   "/DAVATAR_CPU_ONLY", "/Isrc", *files, "/Fo" + tmp + os.sep, "/Fe:" + str(binary)]
+                   "/DAVATAR_CPU_ONLY", "/Isrc", *files, "/Fo" + tmp.replace("\\", "/") + "/", "/Fe:" + str(binary)]
         else:
             cmd = [os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-pthread",
                    "-DAVATAR_CPU_ONLY", "-Isrc", *files, "-o", str(binary)]
@@ -47,6 +50,16 @@ def build(stage, binary):
                                 "src/third_party/mikktspace.c", "-o", obj], check=True)
                 png = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libpng"], text=True)
                 cmd.extend([obj, *shlex.split(png)])
+            else:
+                try:
+                    png_proc = subprocess.run(
+                        ["pkg-config", "--cflags", "--libs", "libpng"],
+                        text=True, capture_output=True, check=False,
+                    )
+                    if png_proc.returncode == 0 and png_proc.stdout.strip():
+                        cmd.extend(shlex.split(png_proc.stdout))
+                except FileNotFoundError:
+                    pass
         subprocess.run(cmd, check=True)
 
 
@@ -57,7 +70,12 @@ def check_reports(folder):
         raise SystemExit(f"Preserve {report}; use a separate CPU candidate.")
     gate = folder / "gate.json"
     data = json.loads(gate.read_text(encoding="utf-8-sig")) if gate.exists() else {}
-    measured = data.get("geometry", {}).get("assembled", {})
+    if not isinstance(data, dict):
+        data = {}
+    geom = data.get("geometry")
+    measured = geom.get("assembled") if isinstance(geom, dict) else {}
+    if not isinstance(measured, dict):
+        measured = {}
     if ((folder / "clearance_report.json").exists() or data.get("clearanceFailures")
             or any(field in measured for field in SKIP["unmeasured"])):
         raise SystemExit(f"Existing clearance evidence in {folder}; use a separate CPU candidate.")

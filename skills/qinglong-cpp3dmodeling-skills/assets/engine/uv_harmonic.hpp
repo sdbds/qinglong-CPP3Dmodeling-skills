@@ -1050,6 +1050,7 @@ inline void solveSingleDiskHarmonic(Chart& ch, const Mesh& m, bool forceSlitDeep
                     return;
                 }
                 double beta = rzNew / (std::max)(1e-30, rz);
+                if (!std::isfinite(beta)) { active = false; return; }
                 for (int i = 0; i < nf; ++i) p[i] = z[i] + beta * p[i];
                 rz = rzNew;
             };

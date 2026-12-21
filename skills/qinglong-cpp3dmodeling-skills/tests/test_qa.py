@@ -18,12 +18,15 @@ from PIL import Image, ImageDraw
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+from qa_lib.cv.silhouette_core import _long_portrait
+from qa_lib.gltf_io import extract_primitive_triangles
 from qa_lib.mesh_roles import (
     REQUIRED_26_EA_MORPHS, REQUIRED_54_HUMANOID_BONES,
     REQUIRED_CUSTOM_EXPRESSIONS, REQUIRED_PRESET_EXPRESSIONS,
 )
 from qa_lib.textures.uv_ops import load_glb_image_rgba
-from qa_lib.reports import diagnostic, report_path
+from qa_lib.reports import diagnostic, report_outputs, report_path
+from run_cpu import check_reports as check_cpu_reports
 
 
 class CliTest(unittest.TestCase):
@@ -376,3 +379,45 @@ class PreservationTests(CliTest):
 
     def test_rebinding_without_palette_swap_is_still_detected(self):
         self.assertTrue(self.audit(stage=6, remap=True))
+
+
+class RegressionEdgeCaseTests(CliTest):
+    def test_long_portrait_handles_empty_foreground_mask(self):
+        filled = np.zeros((128, 128), dtype=bool)
+        filled[10:121, 40:88] = True
+        empty = np.zeros((128, 128), dtype=bool)
+        landmarks = (0.5, 0.5, 0.1, 0.5, 0.5, 300.0)
+        for name, ref_m, ren_m in (("empty_ren", filled, empty), ("empty_ref", empty, filled)):
+            with self.subTest(case=name):
+                res = _long_portrait(ref_m, ren_m, (10, 120), (10, 120), landmarks, 220.0)
+                self.assertIsNone(res)
+
+    def test_report_outputs_does_not_overwrite_with_error_on_system_exit_zero(self):
+        out = self.root / "clean_exit.json"
+        with self.assertRaises(SystemExit) as ctx:
+            with report_outputs(out):
+                raise SystemExit(0)
+        self.assertEqual(ctx.exception.code, 0)
+        if out.exists():
+            self.assertNotEqual(json.loads(out.read_text(encoding="utf-8")).get("status"), "ERROR")
+
+    def test_extract_primitive_triangles_rejects_malformed_index_accessor(self):
+        raw = np.array([0, 1, 2, 0, 1, 2], dtype="<u2").tobytes()
+        for label, acc in (
+            ("normalized", {"bufferView": 0, "componentType": 5123, "count": 3, "type": "SCALAR", "normalized": True}),
+            ("non_scalar", {"bufferView": 0, "componentType": 5123, "count": 3, "type": "VEC2"}),
+        ):
+            with self.subTest(case=label):
+                gltf = {
+                    "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": len(raw)}],
+                    "accessors": [acc],
+                }
+                with self.assertRaises(ValueError):
+                    extract_primitive_triangles(gltf, raw, {"indices": 0, "mode": 4}, 3)
+
+    def test_run_cpu_handles_null_geometry_in_gate_json(self):
+        folder = self.root / "build/qa/stage3"
+        folder.mkdir(parents=True)
+        (folder / "gate.json").write_text('{"geometry": null}', encoding="utf-8")
+        report = check_cpu_reports(folder)
+        self.assertEqual(report, folder / "clearance.json")

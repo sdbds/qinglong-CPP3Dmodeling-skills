@@ -13,13 +13,53 @@ from ..gltf_io import (
     load_glb,
     read_accessor,
 )
-from ..mesh_roles import classify_primitive, tokenize_set
+from ..mesh_roles import REQUIRED_54_HUMANOID_BONES, classify_primitive, tokenize_set
 from .anatomy import analyze_body_topology, analyze_face_topology
 from .mesh_metrics import (
     compute_closed_shell_metrics,
     compute_triangle_quality,
     extract_quad_edges,
 )
+
+
+def _skin_joint_positions(gltf, mesh_index, world_mats):
+    """Recover T5 landmarks from the actual GLB skin, never from arbitrary scene nodes."""
+    nodes = gltf.get("nodes") or []
+    skins = gltf.get("skins") or []
+    bindings = [n.get("skin") for n in nodes if isinstance(n, dict) and n.get("mesh") == mesh_index]
+    if not bindings or not is_int(bindings[0]) or any(i != bindings[0] for i in bindings):
+        return {}
+    si = bindings[0]
+    if not 0 <= si < len(skins) or not isinstance(skins[si], dict):
+        return {}
+    joints = skins[si].get("joints")
+    if not isinstance(joints, list):
+        return {}
+    canonical = {k.lower(): k for k in REQUIRED_54_HUMANOID_BONES}
+    named = {}
+    for i in joints:
+        if not is_int(i) or not 0 <= i < min(len(nodes), len(world_mats)) or not isinstance(nodes[i], dict):
+            continue
+        name = str(nodes[i].get("name") or "").lower().replace("_", "").replace("-", "")
+        if name in canonical:
+            key = canonical[name]
+            named[key] = None if key in named else world_mats[i][:3, 3]
+
+    # A partial or ambiguous chain must still take the existing PCA fallback.
+    positions = {}
+    for side in ("left", "right"):
+        for parts in (("UpperArm", "LowerArm", "Hand"), ("UpperLeg", "LowerLeg", "Foot")):
+            keys = [side + part for part in parts]
+            chain = [named.get(k) for k in keys]
+            if any(p is None or not np.isfinite(p).all() for p in chain):
+                continue
+            if np.all(np.linalg.norm(np.diff(chain, axis=0), axis=1) > 1e-6):
+                positions.update(zip(keys, chain))
+    if positions:
+        for key in ("hips", "chest", "upperChest"):
+            if named.get(key) is not None and np.isfinite(named[key]).all():
+                positions[key] = named[key]
+    return positions
 
 
 def inspect_topology(path, gltf=None, bin_data=None, shared_ctx=None):
@@ -228,7 +268,7 @@ def inspect_topology(path, gltf=None, bin_data=None, shared_ctx=None):
         if role == "face_skin" and ntris >= 800:
             entry["face_flow"] = analyze_face_topology(wpos, qedges, forward_sign)
         elif role == "body_skin" and bbox[1] >= 0.30:
-            deferred_body.append((entry, wpos, qedges))
+            deferred_body.append((entry, wpos, qedges, mi))
 
         prim_reports.append(entry)
 
@@ -238,11 +278,13 @@ def inspect_topology(path, gltf=None, bin_data=None, shared_ctx=None):
     has_body_skin = any(pr["role"] == "body_skin" for pr in prim_reports)
     has_head_parts = has_head_mesh or has_head_bone
     is_headless_hint = True if has_separate_face else None
-    for entry, wpos, qedges in deferred_body:
+    for entry, wpos, qedges, mi in deferred_body:
+        joint_positions = None if is_vrm1 or is_vrm0 else _skin_joint_positions(gltf, mi, world_mats)
         entry["body_flow"] = analyze_body_topology(
             wpos, qedges, bone_pos_map, forward_sign,
             has_separate_face=has_separate_face,
             is_headless_hint=is_headless_hint,
+            joint_positions=joint_positions,
         )
 
     height_m = round(float(global_max[1] - global_min[1]), 4) if global_max[1] > global_min[1] else 0.0

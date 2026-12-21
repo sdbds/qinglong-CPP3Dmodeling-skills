@@ -100,7 +100,16 @@ def run(args):
     try:
         files={'reference':args.reference,'anchors':args.anchors,'anatomy':args.anatomy}
         signature={key:sha(f) for key,f in files.items()}
-        front=json.loads(args.anchors.read_text('utf-8-sig'))['views']['head_front']
+        anchors_doc=json.loads(args.anchors.read_text('utf-8-sig'))
+        views=anchors_doc.get('views') if isinstance(anchors_doc,dict) else None
+        front=None
+        if isinstance(views,dict):
+            for key in ('head_front','front'):
+                if isinstance(views.get(key),dict):
+                    front=views[key]
+                    break
+        if front is None:
+            raise ValueError('face_anchors.json missing views.head_front (or views.front)')
         anatomy=json.loads(args.anatomy.read_text('utf-8-sig'))
         hh=float(anatomy['head_height_crown_to_chin_m'])
         if not np.isfinite(hh) or hh<=0:

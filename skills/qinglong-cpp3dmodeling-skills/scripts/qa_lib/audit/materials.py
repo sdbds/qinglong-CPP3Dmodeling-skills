@@ -228,12 +228,15 @@ def _scale_int_float_to_u8(raw_arr, mode):
     return u8
 
 
-def _decode_pil_rgba_and_alpha(raw_bytes, need_rgba=True, need_fullres_alpha=True):
-    """Single-open PIL decoder returning (rgba_uint8_le1024, alpha_fullres_uint8_le4096) without double decompression."""
+def _inspect_pil_image(raw_bytes, need_rgba=True, need_fullres_alpha=True):
+    """Single-open PIL decoder returning (rgba_uint8_le1024, alpha_fullres_uint8_le4096, has_alpha_ch)."""
     if not _HAS_PIL or not raw_bytes:
-        return None, None
+        return None, None, False
     try:
         with _PILImage.open(io.BytesIO(raw_bytes)) as im:
+            has_alpha_ch = ("A" in im.getbands()) or ("transparency" in im.info)
+            if not need_rgba and not need_fullres_alpha:
+                return None, None, has_alpha_ch
             mode = im.mode or ""
             is_int_float = mode.startswith(("I", "F"))
             w0, h0 = im.size
@@ -242,7 +245,7 @@ def _decode_pil_rgba_and_alpha(raw_bytes, need_rgba=True, need_fullres_alpha=Tru
                 trans_mask = _extract_int_transparency_mask(im, raw_arr) if mode.startswith("I") else None
                 if not need_rgba:
                     if not need_fullres_alpha:
-                        return None, None
+                        return None, None, has_alpha_ch
                     a_full = np.full((h0, w0), 255, dtype=np.uint8)
                     if trans_mask is not None and trans_mask.shape == (h0, w0):
                         a_full[trans_mask] = 0
@@ -254,7 +257,7 @@ def _decode_pil_rgba_and_alpha(raw_bytes, need_rgba=True, need_fullres_alpha=Tru
                             _PILImage.fromarray(a_full, mode="L").resize((nw_a, nh_a), _PILImage.Resampling.NEAREST),
                             dtype=np.uint8,
                         )
-                    return None, a_full
+                    return None, a_full, has_alpha_ch
                 u8 = _scale_int_float_to_u8(raw_arr, mode)
                 if u8.ndim == 2:
                     rgba_full = np.empty((u8.shape[0], u8.shape[1], 4), dtype=np.uint8)
@@ -310,9 +313,17 @@ def _decode_pil_rgba_and_alpha(raw_bytes, need_rgba=True, need_fullres_alpha=Tru
                     else:
                         a_full = a_ch
                     alpha_out = np.asarray(a_full, dtype=np.uint8)
-            return rgba_out, alpha_out
+            return rgba_out, alpha_out, has_alpha_ch
     except Exception:
-        return None, None
+        return None, None, False
+
+
+def _decode_pil_rgba_and_alpha(raw_bytes, need_rgba=True, need_fullres_alpha=True):
+    """Single-open PIL decoder returning (rgba_uint8_le1024, alpha_fullres_uint8_le4096) without double decompression."""
+    rgba_out, alpha_out, _ = _inspect_pil_image(
+        raw_bytes, need_rgba=need_rgba, need_fullres_alpha=need_fullres_alpha
+    )
+    return rgba_out, alpha_out
 
 
 def _decode_pil_rgba(raw_bytes):
@@ -325,13 +336,7 @@ def _decode_pil_alpha_fullres(raw_bytes):
 
 
 def _pil_has_alpha_channel(raw_bytes):
-    if not _HAS_PIL or not raw_bytes:
-        return False
-    try:
-        with _PILImage.open(io.BytesIO(raw_bytes)) as im:
-            return ("A" in im.getbands()) or ("transparency" in im.info)
-    except Exception:
-        return False
+    return _inspect_pil_image(raw_bytes, need_rgba=False, need_fullres_alpha=False)[2]
 
 
 def _resize_rgb_bilinear(rgba_arr, out_w, out_h):
@@ -814,7 +819,7 @@ def audit_materials_and_uvs(
     flat_normal_imgs, identical_shade_mats = [], []
     checked_normal_srcs = set()
     checked_shade_pairs = set()
-    img_rgba_cache, img_alpha_cache, tex_lum_cache = {}, {}, {}
+    img_rgba_cache, img_alpha_cache, img_has_alpha_cache, tex_lum_cache = {}, {}, {}, {}
 
     # Track image sources actively consumed by any MASK / BLEND material so shared RGBA Hair v2 atlases
     # (OPAQUE solid Hair_Dynamic/Hair_Inner + MASK Hair_Cards) never false-warn on unused_hair_alpha_mats,
@@ -869,16 +874,33 @@ def audit_materials_and_uvs(
         if not want_rgba and not want_alpha:
             return
         raw_b = img_raw_bytes[src_idx] if 0 <= src_idx < len(img_raw_bytes) else b""
-        has_a_meta = bool(0 <= src_idx < len(img_info) and img_info[src_idx].get("has_alpha"))
+        ii_m = img_info[src_idx] if 0 <= src_idx < len(img_info) else None
+        has_a_meta = bool(
+            (ii_m and (ii_m.get("has_alpha") or (ii_m.get("fmt") == "WEBP" and ii_m.get("color_type") is None)))
+            or img_has_alpha_cache.get(src_idx)
+        )
         grab_rgba = (src_idx not in img_rgba_cache) and (want_rgba or (want_alpha and (src_idx in rgba_needed_srcs)))
         grab_alpha = (src_idx not in img_alpha_cache) and (want_alpha or has_a_meta)
-        rgba_out, alpha_out = _decode_pil_rgba_and_alpha(
+        rgba_out, alpha_out, has_a_ch = _inspect_pil_image(
             raw_b, need_rgba=grab_rgba, need_fullres_alpha=grab_alpha
         )
+        img_has_alpha_cache[src_idx] = has_a_ch
         if grab_rgba:
             img_rgba_cache[src_idx] = rgba_out
         if grab_alpha:
             img_alpha_cache[src_idx] = alpha_out
+
+    def _get_has_alpha_ch(src_idx):
+        if src_idx in img_has_alpha_cache:
+            return img_has_alpha_cache[src_idx]
+        if src_idx in rgba_needed_srcs and src_idx not in img_rgba_cache:
+            _ensure_decoded(src_idx, need_rgba=True, need_alpha=False)
+            if src_idx in img_has_alpha_cache:
+                return img_has_alpha_cache[src_idx]
+        raw_b = img_raw_bytes[src_idx] if 0 <= src_idx < len(img_raw_bytes) else b""
+        has_a = _pil_has_alpha_channel(raw_b)
+        img_has_alpha_cache[src_idx] = has_a
+        return has_a
 
     def _get_rgba(src_idx):
         _ensure_decoded(src_idx, need_rgba=True, need_alpha=False)
@@ -934,7 +956,7 @@ def audit_materials_and_uvs(
                     has_alpha_ch = bool(ii_meta["has_alpha"])
                 elif fmt_i == "WEBP":
                     if ii_meta["color_type"] is None:
-                        has_alpha_ch = _pil_has_alpha_channel(img_raw_bytes[src_i]) if src_i < len(img_raw_bytes) else False
+                        has_alpha_ch = _get_has_alpha_ch(src_i) if src_i < len(img_raw_bytes) else False
                     else:
                         has_alpha_ch = bool(ii_meta["has_alpha"])
                 elif fmt_i == "JPEG":

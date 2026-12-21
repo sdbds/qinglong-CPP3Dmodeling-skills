@@ -78,6 +78,7 @@ from qa_lib.cv.face_anchors import (
     _map_anchors_to_coarse,
     _sample_patch_labs,
     build_ref_view_prior,
+    load_head_calibration,
     coarse_normalize,
     compute_feat_map,
     estimate_skull_crown_y_c,
@@ -188,7 +189,8 @@ def _run(ap, args, out_dir, publish):
             ref_prior = build_ref_view_prior(view_key, anchors_data, traits_data, ref_skin_hex=args.ref_skin_hex)
             if args.view == "front":
                 ref_d = crown_chin_align_front(rr, rf, mask_raw=r_mask, ref_prior=ref_prior)
-                ren_d = crown_chin_align_front(mr, mf, mask_raw=m_mask, ref_d=ref_d)
+                frame = load_head_calibration(args.render, view_key, args.mask) if m_mask is not None else None
+                ren_d = crown_chin_align_front(mr, mf, mask_raw=m_mask, ref_d=ref_d, calibration=frame)
                 st, fl = evaluate_front(
                     ref_d, ren_d, head_mm, out_diff=args.out, allow_clay=args.allow_clay,
                     strict_pixel_gates=args.strict_pixel_gates,
@@ -248,7 +250,8 @@ def _run(ap, args, out_dir, publish):
             r_mask = load_semantic_mask_aligned(rmp, rr.shape[:2]) if rmp else None
             front_prior = build_ref_view_prior("head_front", anchors_data, traits_data, ref_skin_hex=args.ref_skin_hex)
             ref_d = crown_chin_align_front(rr, rf, mask_raw=r_mask, ref_prior=front_prior)
-            ren_d = crown_chin_align_front(mr, mf, mask_raw=m_mask, ref_d=ref_d)
+            frame = load_head_calibration(fp_ren, "head_front", mp) if m_mask is not None else None
+            ren_d = crown_chin_align_front(mr, mf, mask_raw=m_mask, ref_d=ref_d, calibration=frame)
             ref_skin_lab, ref_hair_lab = ref_d["skin_lab"], ref_d["hair_lab"]
             ren_skin_lab, ren_hair_lab = ren_d["skin_lab"], ren_d["hair_lab"]
             front_aligned = {}

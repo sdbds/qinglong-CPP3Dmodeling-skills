@@ -63,7 +63,22 @@ export async function createProjectReader(project) {
   const previous = new Map();
   const missingSince = new Map();
   const hashes = new Map();
+  const activeReads = new Set();
   let stateCache;
+  let stateMissingSince = 0;
+
+  function isPinned(url) {
+    for (const set of activeReads) if (set.has(url)) return true;
+    return false;
+  }
+
+  function pruneRegistry() {
+    if (registry.size <= 4096) return;
+    for (const key of registry.keys()) {
+      if (registry.size <= 4096) break;
+      if (!isPinned(key)) registry.delete(key);
+    }
+  }
 
   // Never resolve user-supplied HTTP paths. Only issue IDs for discovered
   // assets; check the real file again when serving it, including junctions.
@@ -106,9 +121,15 @@ export async function createProjectReader(project) {
   async function readState() {
     const item = await metadata('state/pipeline_state.json');
     if (!item) {
-      if (stateCache) throw new Error('Waiting for state replacement');
+      if (stateCache) {
+        if (!stateMissingSince) stateMissingSince = Date.now();
+        if (Date.now() - stateMissingSince < 2000) throw new Error('Waiting for state replacement');
+        stateCache = null;
+        stateMissingSince = 0;
+      }
       return {};
     }
+    stateMissingSince = 0;
     if (stateCache?.stamp === item.stamp) return stateCache.value;
     if (!item.bytes || item.bytes > 64 * 1024 * 1024) throw new Error('Invalid pipeline state');
     const fh = await checkedOpen(item);
@@ -122,19 +143,21 @@ export async function createProjectReader(project) {
     }
   }
 
-  async function asset(dir, logical) {
+  async function asset(dir, logical, pinned) {
     const item = await metadata(dir + logical);
     if (!item || !item.bytes) return;
     const rev = sum(item.logical + ':' + item.stamp).slice(0, 24);
     const url = '/asset/' + rev + path.posix.extname(logical).toLowerCase();
     registry.delete(url);
     registry.set(url, item);
-    if (registry.size > 4096) registry.delete(registry.keys().next().value);
+    pinned?.add(url);
+    pruneRegistry();
     return { name: nameOf(logical), path: logical, url, rev, bytes: item.bytes };
   }
 
   async function fingerprint(entry) {
     const record = registry.get(entry.url);
+    if (!record) throw new Error('Asset record evicted');
     const cached = hashes.get(record.logical);
     if (cached?.stamp === record.stamp) return cached;
     const hash = createHash('sha256');
@@ -188,8 +211,10 @@ export async function createProjectReader(project) {
       }
       const binding = [model?.rev, subject?.rev].join('/');
       const observed = last?.bindings.get(r.rev) ?? binding;
-      if (observed !== binding || (subject &&
-          registry.get(r.url).mtime + 1000 < registry.get(subject.url).mtime)) stale = true;
+      const reportRecord = registry.get(r.url);
+      const subjectRecord = subject && registry.get(subject.url);
+      if (observed !== binding || (reportRecord && subjectRecord &&
+          reportRecord.mtime + 1000 < subjectRecord.mtime)) stale = true;
       bindings.set(r.rev, observed);
     }
     previous.set(version.id, { path: model?.path, candidate: version.candidate, bindings });
@@ -204,7 +229,7 @@ export async function createProjectReader(project) {
     return stale ? 'stale' : 'unverified';
   }
 
-  async function details(v, source, state) {
+  async function details(v, source, state, pinned) {
     const { dir, base } = source;
     const entries = [];
     async function walk(folder, depth = 0) {
@@ -247,7 +272,7 @@ export async function createProjectReader(project) {
           const files = (await list(dir + base + folder)).filter(d => d.isFile() && angle.test(d.name));
           if (!files.length) continue;
           for (const d of files) {
-            const file = await asset(dir, base + folder + '/' + d.name);
+            const file = await asset(dir, base + folder + '/' + d.name, pinned);
             if (file) v.images.push({ ...file, ref: true, refType });
           }
           break;
@@ -257,12 +282,14 @@ export async function createProjectReader(project) {
     const model = v.models[0];
     const indexed = model && Object.hasOwn(source.hashes, model.path);
     for (const key of entries) {
-      const f = await asset(dir, key);
+      const f = await asset(dir, key, pinned);
       if (!f) continue;
       // Live stage directories can retain earlier experiments outside the
       // selected snapshot. Never let those older files replace its reports.
+      const fRecord = registry.get(f.url);
+      const modelRecord = model && registry.get(model.url);
       if (indexed && !Object.hasOwn(source.hashes, key) && !clip.test(key)
-          && registry.get(f.url).mtime < registry.get(model.url).mtime) continue;
+          && fRecord && modelRecord && fRecord.mtime < modelRecord.mtime) continue;
       if (report.test(f.name)) v.reports.push(f);
       else if (clip.test(key)) v.clips.push(f);
       else v.images.push(f);
@@ -273,110 +300,117 @@ export async function createProjectReader(project) {
   }
 
   async function read(selection) {
-    const state = await readState();
-    const stage = Number(state.activeStage ?? state.active_stage);
-    const approved = state.approvedStages ?? state.approved_stages ?? [];
-    const versions = [];
-    const sources = new Map();
-    const snapshots = snapshotList(state);
-    if (!snapshots.length) {
-      for (const d of await list('state/snapshots')) {
-        const n = Number(/^stage-([1-8])$/.exec(d.name)?.[1]);
-        if (n && d.isDirectory()) snapshots.push({
-          id: d.name, stage: n, dir: 'state/snapshots/' + d.name + '/', base: '', hashes: {},
-        });
-      }
-    }
-    const folders = new Map();
-    async function files(folder) {
-      if (!folders.has(folder)) folders.set(folder, await list(folder));
-      return folders.get(folder);
-    }
-    async function add(id, label, n, kind, candidate, source, keys, show, isApproved) {
-      const items = [];
-      for (const key of keys) {
-        const file = await asset(source.dir, key);
-        if (file) items.push(file);
-      }
-      const last = previous.get(id);
-      const prior = last?.candidate === candidate && last?.path;
-      if (kind === 'live' && prior && !items.some(f => f.path === prior)) {
-        if (!missingSince.has(id)) missingSince.set(id, Date.now());
-        if (Date.now() - missingSince.get(id) < 2000) throw new Error('Waiting for model replacement');
-      } else missingSince.delete(id);
-      if (!items.length && !show) return;
-      items.sort((a,b) => rank(a.name) - rank(b.name));
-      sources.set(id, source);
-      versions.push({ id, label, stage: n, kind, candidate, models: items, approved: isApproved || null,
-        images: [], reports: [], clips: [], quality: 'unverified' });
-    }
-
-    for (let n = 1; n <= 8; n++) {
-      const info = state['stage' + n] ?? {};
-      const candidate = text(info.candidate);
-      const ref = snapshots.find(s => s.id === (candidate || 'stage-' + n));
-      const gate = relative(info.gate);
-      const base = gate ? stageBase(n, [], gate) : ref?.base ?? '';
-      const conflict = candidate && ref && gate && ref.base !== base
-        && Object.hasOwn(ref.hashes, ref.base + 'build/qa/stage' + n + '/gate.json');
-      if (base === null || (gate && (!safe(gate) || !gate.startsWith('build/'))) || conflict) {
-        if (stage === n || selection === 'live-' + n) throw new Error('Waiting for consistent stage paths');
-        continue;
-      }
-      const build = base + 'build';
-      const names = await files(build);
-      const keys = names.filter(d => d.isFile() && models.test(d.name)
-        && new RegExp('^stage' + n + '[_.-]', 'i').test(d.name)).map(d => build + '/' + d.name);
-      const show = stage === n || (await files(build + '/qa')).some(d => d.isDirectory() && d.name === 'stage' + n);
-      await add('live-' + n, 'Stage ' + n, n, 'live', candidate,
-        { dir: '', base, hashes: ref?.hashes ?? {} }, keys, show, Array.isArray(approved) && approved.includes(n));
-    }
-
-    for (const snap of snapshots) {
-      const { id, stage: n, base, dir } = snap;
-      const keys = snap.single ? [snap.single] : Object.keys(snap.hashes).filter(k =>
-        safe(k) && models.test(k) && (k.startsWith(base + 'build/stage' + n + '_') || k === 'model.vrm'));
-      if (!keys.length) {
-        for (const d of await files(dir.slice(0, -1))) {
-          if (d.isFile() && models.test(d.name)) keys.push(d.name);
-        }
-        for (const d of await files(dir + base + 'build')) {
-          if (d.isFile() && d.name.startsWith('stage' + n + '_') && models.test(d.name))
-            keys.push(base + 'build/' + d.name);
+    const pinned = new Set();
+    activeReads.add(pinned);
+    try {
+      const state = await readState();
+      const stage = Number(state.activeStage ?? state.active_stage);
+      const approved = state.approvedStages ?? state.approved_stages ?? [];
+      const versions = [];
+      const sources = new Map();
+      const snapshots = snapshotList(state);
+      if (!snapshots.length) {
+        for (const d of await list('state/snapshots')) {
+          const n = Number(/^stage-([1-8])$/.exec(d.name)?.[1]);
+          if (n && d.isDirectory()) snapshots.push({
+            id: d.name, stage: n, dir: 'state/snapshots/' + d.name + '/', base: '', hashes: {},
+          });
         }
       }
-      const ok = Array.isArray(approved) && approved.includes(n)
-        && (state.approvals?.['stage-' + n]?.candidate === id || id === 'stage-' + n
-          || relative(state.snapshots?.['stage-' + n]?.path) === dir.slice(0, -1));
-      await add('snapshot-' + id, id, n, 'snapshot', id, snap, keys, n < 3, ok);
-    }
-
-    const canonical = state.canonical_outputs ?? state.canonicalOutputs ?? {};
-    const outputHashes = {};
-    for (const v of Object.values(canonical)) {
-      const p = relative(v?.path);
-      if (safe(p) && /^output\/[^/]+\.(vrm|glb)$/i.test(p)) outputHashes[p] = v.sha256;
-    }
-    const delivered = Object.keys(outputHashes);
-    if (!delivered.length) {
-      for (const d of await files('output')) if (d.isFile() && models.test(d.name)) delivered.push('output/' + d.name);
-    }
-    await add('output', 'Output', 7, 'output', '', { dir: '', base: '', hashes: outputHashes }, delivered);
-    const active = versions.find(v => v.stage === stage && v.kind === 'live')
-      ?? versions.filter(v => v.kind === 'live' && v.models.length).at(-1)
-      ?? versions.find(v => v.kind === 'output') ?? versions.at(-1);
-    const selected = versions.find(v => v.id === selection) ?? active;
-    if (selected) {
-      const latest = selected.models[0];
-      const record = latest && registry.get(latest.url);
-      if (record && Date.now() - record.mtime < 250) {
-        await delay(250);
-        if ((await metadata(record.logical))?.stamp !== record.stamp) throw new Error('Updating model');
+      const folders = new Map();
+      async function files(folder) {
+        if (!folders.has(folder)) folders.set(folder, await list(folder));
+        return folders.get(folder);
       }
-      await details(selected, sources.get(selected.id), state);
+      async function add(id, label, n, kind, candidate, source, keys, show, isApproved) {
+        const items = [];
+        for (const key of keys) {
+          const file = await asset(source.dir, key, pinned);
+          if (file) items.push(file);
+        }
+        const last = previous.get(id);
+        const prior = last?.candidate === candidate && last?.path;
+        if (kind === 'live' && prior && !items.some(f => f.path === prior)) {
+          if (!missingSince.has(id)) missingSince.set(id, Date.now());
+          if (Date.now() - missingSince.get(id) < 2000) throw new Error('Waiting for model replacement');
+        } else missingSince.delete(id);
+        if (!items.length && !show) return;
+        items.sort((a,b) => rank(a.name) - rank(b.name));
+        sources.set(id, source);
+        versions.push({ id, label, stage: n, kind, candidate, models: items, approved: isApproved || null,
+          images: [], reports: [], clips: [], quality: 'unverified' });
+      }
+
+      for (let n = 1; n <= 8; n++) {
+        const info = state['stage' + n] ?? {};
+        const candidate = text(info.candidate);
+        const ref = snapshots.find(s => s.id === (candidate || 'stage-' + n));
+        const gate = relative(info.gate);
+        const base = gate ? stageBase(n, [], gate) : ref?.base ?? '';
+        const conflict = candidate && ref && gate && ref.base !== base
+          && Object.hasOwn(ref.hashes, ref.base + 'build/qa/stage' + n + '/gate.json');
+        if (base === null || (gate && (!safe(gate) || !gate.startsWith('build/'))) || conflict) {
+          if (stage === n || selection === 'live-' + n) throw new Error('Waiting for consistent stage paths');
+          continue;
+        }
+        const build = base + 'build';
+        const names = await files(build);
+        const keys = names.filter(d => d.isFile() && models.test(d.name)
+          && new RegExp('^stage' + n + '[_.-]', 'i').test(d.name)).map(d => build + '/' + d.name);
+        const show = stage === n || (await files(build + '/qa')).some(d => d.isDirectory() && d.name === 'stage' + n);
+        await add('live-' + n, 'Stage ' + n, n, 'live', candidate,
+          { dir: '', base, hashes: ref?.hashes ?? {} }, keys, show, Array.isArray(approved) && approved.includes(n));
+      }
+
+      for (const snap of snapshots) {
+        const { id, stage: n, base, dir } = snap;
+        const keys = snap.single ? [snap.single] : Object.keys(snap.hashes).filter(k =>
+          safe(k) && models.test(k) && (k.startsWith(base + 'build/stage' + n + '_') || k === 'model.vrm'));
+        if (!keys.length) {
+          for (const d of await files(dir.slice(0, -1))) {
+            if (d.isFile() && models.test(d.name)) keys.push(d.name);
+          }
+          for (const d of await files(dir + base + 'build')) {
+            if (d.isFile() && d.name.startsWith('stage' + n + '_') && models.test(d.name))
+              keys.push(base + 'build/' + d.name);
+          }
+        }
+        const ok = Array.isArray(approved) && approved.includes(n)
+          && (state.approvals?.['stage-' + n]?.candidate === id || id === 'stage-' + n
+            || relative(state.snapshots?.['stage-' + n]?.path) === dir.slice(0, -1));
+        await add('snapshot-' + id, id, n, 'snapshot', id, snap, keys, n < 3, ok);
+      }
+
+      const canonical = state.canonical_outputs ?? state.canonicalOutputs ?? {};
+      const outputHashes = {};
+      for (const v of Object.values(canonical)) {
+        const p = relative(v?.path);
+        if (safe(p) && /^output\/[^/]+\.(vrm|glb)$/i.test(p)) outputHashes[p] = v.sha256;
+      }
+      const delivered = Object.keys(outputHashes);
+      if (!delivered.length) {
+        for (const d of await files('output')) if (d.isFile() && models.test(d.name)) delivered.push('output/' + d.name);
+      }
+      await add('output', 'Output', 7, 'output', '', { dir: '', base: '', hashes: outputHashes }, delivered);
+      const active = versions.find(v => v.stage === stage && v.kind === 'live')
+        ?? versions.filter(v => v.kind === 'live' && v.models.length).at(-1)
+        ?? versions.find(v => v.kind === 'output') ?? versions.at(-1);
+      const selected = versions.find(v => v.id === selection) ?? active;
+      if (selected) {
+        const latest = selected.models[0];
+        const record = latest && registry.get(latest.url);
+        if (record && Date.now() - record.mtime < 250) {
+          await delay(250);
+          if ((await metadata(record.logical))?.stamp !== record.stamp) throw new Error('Updating model');
+        }
+        await details(selected, sources.get(selected.id), state, pinned);
+      }
+      return { project: text(state.character_name ?? state.characterName) || path.basename(root),
+        activeId: active?.id ?? null, versions };
+    } finally {
+      activeReads.delete(pinned);
+      pruneRegistry();
     }
-    return { project: text(state.character_name ?? state.characterName) || path.basename(root),
-      activeId: active?.id ?? null, versions };
   }
 
   async function openAsset(url) {

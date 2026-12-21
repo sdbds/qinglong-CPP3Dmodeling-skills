@@ -27,7 +27,7 @@ function fail(res, code) {
 async function sendFile(req, res, fh, bytes, name) {
   try {
     res.writeHead(200, {
-      'Content-Type': types[path.extname(name)] ?? 'application/octet-stream',
+      'Content-Type': types[path.extname(name).toLowerCase()] ?? 'application/octet-stream',
       'Content-Length': bytes,
     });
     if (req.method === 'HEAD') return res.end();
@@ -41,9 +41,10 @@ export async function startServer(project, { port = 0 } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid preview port');
   const reader = await createProjectReader(project);
   const host = '127.0.0.1';
+  let authority = '';
+  let origin = '';
   const server = createServer(async (req, res) => {
-    const authority = host + ':' + server.address().port;
-    const origin = 'http://' + authority;
+    if (!authority) return fail(res, 503);
     const site = req.headers['sec-fetch-site'];
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
@@ -65,7 +66,14 @@ export async function startServer(project, { port = 0 } = {}) {
       const name = staticRoutes.get(pathname);
       if (name) {
         const fh = await open(new URL(name, import.meta.url), 'r');
-        return await sendFile(req, res, fh, (await fh.stat()).size, name);
+        let bytes;
+        try {
+          bytes = (await fh.stat()).size;
+        } catch (error) {
+          await fh.close();
+          throw error;
+        }
+        return await sendFile(req, res, fh, bytes, name);
       }
       if (pathname.startsWith('/asset/')) {
         const file = await reader.openAsset(pathname);
@@ -88,11 +96,13 @@ export async function startServer(project, { port = 0 } = {}) {
     server.on('error', onError);
     server.once('listening', () => {
       server.off('error', onError);
+      authority = host + ':' + server.address().port;
+      origin = 'http://' + authority;
       resolve();
     });
     server.listen(port, host);
   });
-  const url = 'http://' + host + ':' + server.address().port + '/';
+  const url = origin + '/';
   return { server, url, close: () => new Promise(resolve => {
     server.close(resolve);
     server.closeAllConnections();
@@ -105,7 +115,11 @@ export async function main(args) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--open') launch = true;
-    else if (arg === '--port') port = Number(args[++i]);
+    else if (arg === '--port') {
+      const rawPort = args[++i];
+      if (!rawPort || !rawPort.trim()) throw new Error('Invalid preview port');
+      port = Number(rawPort);
+    }
     else if (arg === '--help') return console.log(usage);
     else if (!project && !arg.startsWith('-')) project = arg;
     else throw new Error(usage);
@@ -115,13 +129,18 @@ export async function main(args) {
   console.log('Preview: ' + url + '\nCtrl+C to stop.');
   if (launch) {
     const win = process.platform === 'win32';
-    const launcher = win ? path.join(process.env.SystemRoot, 'System32', 'rundll32.exe')
-      : process.platform === 'darwin' ? 'open' : 'xdg-open';
-    const browser = spawn(launcher, win ? ['url.dll,FileProtocolHandler', url] : [url], {
-      windowsHide: true, detached: true, stdio: 'ignore',
-    });
-    browser.on('error', () => console.warn('Please open ' + url + ' in your browser.'));
-    browser.unref();
+    const winRoot = process.env.SystemRoot || process.env.WINDIR;
+    if (win && !winRoot) {
+      console.warn('Please open ' + url + ' in your browser.');
+    } else {
+      const launcher = win ? path.join(winRoot, 'System32', 'rundll32.exe')
+        : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const browser = spawn(launcher, win ? ['url.dll,FileProtocolHandler', url] : [url], {
+        windowsHide: true, detached: true, stdio: 'ignore',
+      });
+      browser.on('error', () => console.warn('Please open ' + url + ' in your browser.'));
+      browser.unref();
+    }
   }
 }
 

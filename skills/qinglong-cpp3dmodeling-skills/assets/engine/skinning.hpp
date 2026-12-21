@@ -11,9 +11,11 @@
 #include "subdiv.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -781,6 +783,22 @@ inline unsigned chooseThreadCount(int count, int minParallelCount, int minChunkP
     return (std::min)(hw, (std::min)(16u, byWork));
 }
 
+namespace detail {
+struct ThreadJoinGuard {
+    vector<std::thread>& workers;
+    explicit ThreadJoinGuard(vector<std::thread>& w) noexcept : workers(w) {}
+    ~ThreadJoinGuard() noexcept {
+        for (auto& th : workers) {
+            if (th.joinable()) {
+                try { th.join(); } catch (...) {}
+            }
+        }
+    }
+    ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+    ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+};
+} // namespace detail
+
 template <typename Fn>
 inline void parallelForIndexed(int count, unsigned nThreads, Fn&& fn) {
     if (count <= 0) return;
@@ -788,24 +806,36 @@ inline void parallelForIndexed(int count, unsigned nThreads, Fn&& fn) {
         fn(0u, 0, count);
         return;
     }
-    vector<std::thread> workers;
-    workers.reserve(nThreads - 1u);
-    const int chunk = (count + int(nThreads) - 1) / int(nThreads);
-    for (unsigned t = 0; t + 1u < nThreads; ++t) {
-        const int beg = int(t) * chunk;
-        const int end = (std::min)(count, beg + chunk);
-        if (beg < end) {
-            workers.emplace_back([&, t, beg, end]() { fn(t, beg, end); });
+    std::atomic<bool> errClaimed{false};
+    std::exception_ptr workerErr;
+    auto runChunk = [&](unsigned t, int beg, int end) noexcept {
+        try {
+            fn(t, beg, end);
+        } catch (...) {
+            if (!errClaimed.exchange(true, std::memory_order_acq_rel)) {
+                workerErr = std::current_exception();
+            }
+        }
+    };
+    {
+        vector<std::thread> workers;
+        workers.reserve(nThreads - 1u);
+        detail::ThreadJoinGuard joinGuard(workers);
+        const int chunk = (count + int(nThreads) - 1) / int(nThreads);
+        for (unsigned t = 0; t + 1u < nThreads; ++t) {
+            const int beg = int(t) * chunk;
+            const int end = (std::min)(count, beg + chunk);
+            if (beg < end) {
+                workers.emplace_back(runChunk, t, beg, end);
+            }
+        }
+        const unsigned lastT = nThreads - 1u;
+        const int lastBeg = int(lastT) * chunk;
+        if (lastBeg < count) {
+            runChunk(lastT, lastBeg, count);
         }
     }
-    const unsigned lastT = nThreads - 1u;
-    const int lastBeg = int(lastT) * chunk;
-    if (lastBeg < count) {
-        fn(lastT, lastBeg, count);
-    }
-    for (auto& th : workers) {
-        if (th.joinable()) th.join();
-    }
+    if (workerErr) std::rethrow_exception(workerErr);
 }
 
 template <typename Fn>

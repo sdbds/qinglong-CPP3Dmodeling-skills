@@ -64,7 +64,7 @@ Use a stage-specific `src/main.cpp` and compile `src/bake.cu` as a separate tran
 
 > Note: If `/WX` is enabled on C++ sources, compile the third-party C file `src/third_party/mikktspace.c` separately without `/WX` (e.g. `/W0` or default `/O2 /c` as above) to avoid third-party C4456/C4201 warnings.
 
-**Skill regression tests** (not avatar QA): run `python -B -m unittest discover -s tests -v` from the skill root with the selected C++ toolchain (POSIX C++17 or x64 Developer PowerShell). The tests build the examples in temporary directories. Skipped native tests do not count as a verified build.
+**Skill regression tests** (not avatar QA): run `python -B -m unittest discover -s tests -v` and `node --test tests/head_calibration.test.mjs` (install `scripts/node_modules` first via `npm install --prefix scripts --ignore-scripts`) from the skill root with the selected C++ toolchain (POSIX C++17 or x64 Developer PowerShell). The tests build the examples in temporary directories. Skipped native tests do not count as a verified build.
 
 ---
 
@@ -162,12 +162,13 @@ Layer A reads embedded images by default. For an authorized asset tree, pass `--
 ```bash
 # Full Stage 4-7 Texture Atlas + High-Res 1024px Garment Detail + Motif Gate (auto-discovers ../config/garment_details.json)
 python -B tools/check_textures.py --model <model.vrm|glb> \
+  [--texture-root <dir>] \
   --views-dir views --renders-dir <ortho_dir> \
   [--details config/garment_details.json] \
   [--out-dir <out>] [--stage 4] [--height-m <H>] [--head-height-m <HH>] [--pose {auto,tpose,apose}] [--strict-pixel-gates] [--json <report.json>]
 
 # Layer A model-only atlas/UV/channel forensics
-python -B tools/check_textures.py --model <model.vrm|glb> [--out-dir <out>] [--stage 4] [--strict-pixel-gates]
+python -B tools/check_textures.py --model <model.vrm|glb> [--texture-root <dir>] [--out-dir <out>] [--stage 4] [--strict-pixel-gates]
 
 # Stage 3 clay structural motif audit (checks geometry_and_texture motifs before Stage 4 texturing!)
 python -B tools/check_textures.py --views-dir views --renders-dir build/qa/stage3 \
@@ -175,6 +176,18 @@ python -B tools/check_textures.py --views-dir views --renders-dir build/qa/stage
 ```
 - **Exit codes**: `0` PASS, `1` FAIL, `2` error. `--out-dir` is optional (defaults to `<renders_dir>/textures` when `--renders-dir` is supplied, or `<dirname(model)>/textures_qa` for model-only runs).
 - **Outputs**: `texture_report.json`, `texture_atlas_review.png` (BaseColor + UV wireframe + overlap/stretch overlay | Shade | Normal | ORM), `texture_detail_diff_{front,back,left,right}.png` (1024px Ref | Render | High-Freq Missing/Matched/Extra Edge Diff | Sub-Tile ΔE Heatmap), and `garment_details_sheet.png` (zoomed per-motif inspection rows).
+
+### `run_cpu.py`
+```bash
+python -B tools/run_cpu.py --stage {3,4,5,6,7,8} [-- <driver_args...>]
+```
+- Compiles and executes the stage C++17 driver with `AVATAR_CPU_ONLY` (no CUDA runtime; links `src/export_vrm.cpp`, `src/third_party/mikktspace.c`, and `src/bake.cpp` on Stage 4+). For Stages 3, 4, and 8, records `build/qa/stageN/clearance.json` with `status: "SKIPPED"` and exits non-zero if existing CUDA clearance evidence would be overwritten.
+
+### `build_view_sheet.py`
+```bash
+python -B tools/build_view_sheet.py [--views <dir>] [--anchors <path>]
+```
+- Portable Stage 2 review-plate generator (defaults: `--views views`, `--anchors config/face_anchors.json`). Composes `views/stage2_8views_review.png` from the 8 square `head_*`/`body_*` PNGs with common-row horizontal guide lines from `head_front`/`body_front` (plus `chin_xy` and `eye_boxes` when present in `face_anchors.json`).
 
 ### `verify_avatar.mjs` & `verify_report.json`
 ```bash
@@ -197,10 +210,12 @@ node tools/verify_avatar.mjs <model.vrm|glb> \
 {
   "ok": true,
   "modes": ["ortho", "stage4"],
+  "softwareRenderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))",
   "hasVrm": true,
   "vrmVersion": "1",
   "bounds": { "height": 1.68, "width": 1.42, "depth": 0.34, "minY": 0.0, "maxY": 1.68 },
-  "tangentAudit": { "patched": 8, "missingTangents": [], "skippedUnsupported": [] },
+  "tangentAudit": { "patched": 8, "repairedTangents": 0, "missingTangents": [], "missingMorphTangents": [], "skippedUnsupported": [] },
+  "headCalibration": { "head_front": { "chinX": 0.5, "chinY": 0.72, "spanMm": 310.0, "sha256": "...", "maskSha256": "..." } },
   "gltfValidator": { "skipped": false, "numErrors": 0, "numWarnings": 0, "numInfos": 0, "numHints": 0, "reportPath": "build/qa/gltf_validator.json" },
   "missingBones": [],
   "missingExpressions": [],
@@ -214,7 +229,7 @@ node tools/verify_avatar.mjs <model.vrm|glb> \
 }
 ```
 
-> Note: `gltfValidator.reportPath` is omitted from `verify_report.json` when `--skip-validate` is passed (`"skipped": true`).
+> Note: `gltfValidator.reportPath` is omitted from `verify_report.json` when `--skip-validate` is passed (`"skipped": true`). `softwareRenderer` is emitted when `--software` (or `AVATAR_SOFTWARE_RENDERING=1`) is active, and `headCalibration` is emitted when orthographic head views are rendered.
 
 ### `build_preview.mjs`
 ```bash

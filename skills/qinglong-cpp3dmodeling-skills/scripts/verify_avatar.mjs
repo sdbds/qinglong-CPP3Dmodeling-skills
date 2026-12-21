@@ -30,6 +30,8 @@
  *   --channel <name>        Browser channel: auto | msedge | chrome | chromium | bundled (default: auto)
  *   --software              Force headless ANGLE / SwiftShader for hosts without a GPU
  *   --skip-validate         Skip gltf-validator preflight check
+ *   --fail-fast             Skip Chromium launch/rendering when gltf-validator fails with errors
+ *   --eval-timeout-ms <ms>  Timeout in milliseconds for browser rendering evaluation (default: 180000)
  *   --head-only-portrait    Hide body/garments during head_* ortho & masks when views/head_*.png omit shoulders
  *   --head-frame-mode <m>   Head portrait framing in ortho mode: tight | full | auto (default: auto)
  *   --hair-segments <list>  Toggle visible hair segments globally (clay/ortho/stage4/strip/rig/expressions/motion): all | none | comma-list of front,side,back,top,base,nobase
@@ -38,6 +40,7 @@
  */
 
 import { chromium } from 'playwright-core';
+import { createHash } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -136,6 +139,40 @@ export function isAutoAnimalEarBox(ear, face, pureFaceW, pureFaceH) {
   );
 }
 
+// A Face mesh may terminate at a wide, planar neck seam below the actual chin.
+// Work in world space (+Z forward) and leave uncertain or nonstandard meshes alone.
+export function findAnteriorChin(points) {
+  if (!points.length) return null;
+  let minX = Infinity, maxX = -Infinity, floor = Infinity, top = -Infinity, front = -Infinity;
+  for (const p of points) {
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    floor = Math.min(floor, p.y);
+    top = Math.max(top, p.y);
+    front = Math.max(front, p.z);
+  }
+  const h = top - floor, w = maxX - minX;
+  if (!(h > 0 && w > 0)) return null;
+  const ring = points.filter(p => p.y - floor <= h * 0.002);
+  if (ring.length < 8) return null;
+  let left = Infinity, right = -Infinity, neckFront = -Infinity;
+  for (const p of ring) {
+    left = Math.min(left, p.x);
+    right = Math.max(right, p.x);
+    neckFront = Math.max(neckFront, p.z);
+  }
+  const mid = (minX + maxX) / 2;
+  if (left >= mid || right <= mid || right - left < w * 0.12 || front - neckFront < w * 0.1) return null;
+  const anterior = neckFront + (front - neckFront) * 0.2;
+  let chin = null;
+  for (const p of points) {
+    if (Math.abs(p.x - mid) > w * 0.1 || p.z < anterior) continue;
+    if (!chin || p.y < chin.y) chin = p;
+  }
+  if (!chin || chin.y - floor >= h * 0.4) return null;
+  return { x: mid, y: chin.y, z: chin.z, left, right, neckFront };
+}
+
 export function computeAdaptiveHeadFrame({
   headBoxEmpty,
   headMinY,
@@ -174,7 +211,7 @@ export function computeAdaptiveHeadFrame({
 const USAGE =
   'Usage: node verify_avatar.mjs <model.vrm|glb> [--mode <clay|ortho|hair_segments|strip|stage4|rig|expressions|motion|all>] ' +
   '[--out <dir>] [--vrma clip.vrma] [--channel auto|msedge|chrome|chromium|bundled] ' +
-  '[--software] [--skip-validate] [--head-only-portrait] [--head-frame-mode tight|full|auto] ' +
+  '[--software] [--skip-validate] [--fail-fast] [--eval-timeout-ms <ms>] [--head-only-portrait] [--head-frame-mode tight|full|auto] ' +
   '[--hair-segments all|none|front,side,back,top[,base|nobase]] [--report <path>]';
 
 export function parseArgs(argv) {
@@ -187,6 +224,8 @@ export function parseArgs(argv) {
     out: 'build/qa',
     vrma: null,
     skipValidate: false,
+    failFast: false,
+    evalTimeoutMs: 180000,
     headOnlyPortrait: false,
     headFrameMode: 'auto',
     hairSegments: 'all',
@@ -230,6 +269,15 @@ export function parseArgs(argv) {
       args.software = true;
     } else if (a === '--skip-validate') {
       args.skipValidate = true;
+    } else if (a === '--fail-fast') {
+      args.failFast = true;
+    } else if (a === '--eval-timeout-ms') {
+      const rawMs = takeValue(a, i++);
+      const ms = Number(rawMs);
+      if (!Number.isInteger(ms) || ms <= 0) {
+        throw new Error(`Invalid --eval-timeout-ms "${rawMs}". Expected a positive integer.`);
+      }
+      args.evalTimeoutMs = ms;
     } else if (a === '--head-only-portrait') {
       args.headOnlyPortrait = true;
     } else if (a === '--head-frame-mode') {
@@ -299,11 +347,17 @@ async function launchBrowser(channel, software) {
   if (channel && channel !== 'auto') {
     return chromium.launch({ channel, headless: true, args: baseArgs });
   }
-  const attempts = [
-    { label: 'msedge', opts: { channel: 'msedge', headless: true, args: baseArgs } },
-    { label: 'chrome', opts: { channel: 'chrome', headless: true, args: baseArgs } },
-    { label: 'chromium', opts: { headless: true, args: baseArgs } },
-  ];
+  const attempts = process.platform === 'win32'
+    ? [
+        { label: 'msedge', opts: { channel: 'msedge', headless: true, args: baseArgs } },
+        { label: 'chrome', opts: { channel: 'chrome', headless: true, args: baseArgs } },
+        { label: 'chromium', opts: { headless: true, args: baseArgs } },
+      ]
+    : [
+        { label: 'chromium', opts: { headless: true, args: baseArgs } },
+        { label: 'chrome', opts: { channel: 'chrome', headless: true, args: baseArgs } },
+        { label: 'msedge', opts: { channel: 'msedge', headless: true, args: baseArgs } },
+      ];
   const failures = [];
   for (const attempt of attempts) {
     try {
@@ -384,6 +438,10 @@ async function main() {
         const msg = `gltf-validator FAILED with ${qaReport.gltfValidator.numErrors} error(s). See ${displayPath(valPath)}`;
         console.error(msg);
         qaReport.errors.push(msg);
+        if (opts.failFast) {
+          console.error('Skipping Chromium rendering due to --fail-fast after gltf-validator failure.');
+          return;
+        }
       }
     }
 
@@ -465,17 +523,21 @@ async function main() {
       content: `globalThis.__qaVerifyHelpers = {
         isAutoAnimalEarBox: ${isAutoAnimalEarBox.toString()},
         computeAdaptiveHeadFrame: ${computeAdaptiveHeadFrame.toString()},
+        findAnteriorChin: ${findAnteriorChin.toString()},
         animalEarPattern: ${JSON.stringify(ANIMAL_EAR_RE.source)},
         animalEarFlags: ${JSON.stringify(ANIMAL_EAR_RE.flags)}
       };`,
     });
     await page.goto(rootOrigin + '/');
 
-    const result = await page.evaluate(
+    let evalTimer;
+    const result = await Promise.race([
+      page.evaluate(
       async ({ requestedModes, usedAll, explicitVrmModes, hasVrma, headOnlyPortrait, headFrameMode, hairSegmentList, software }) => {
         const {
           isAutoAnimalEarBox,
           computeAdaptiveHeadFrame,
+          findAnteriorChin,
           animalEarPattern,
           animalEarFlags,
         } = globalThis.__qaVerifyHelpers;
@@ -537,7 +599,9 @@ async function main() {
         const gl = renderer.getContext();
         const debug = software && gl.getExtension('WEBGL_debug_renderer_info');
         const renderDevice = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : null;
-        if (software && renderDevice && !/swiftshader/i.test(renderDevice)) {
+        if (software && !renderDevice) {
+          localWarnings.push('Requested SwiftShader (--software) but WEBGL_debug_renderer_info was unavailable; could not verify software renderer.');
+        } else if (software && !/swiftshader/i.test(renderDevice)) {
           localErrors.push('Requested SwiftShader but Chromium selected a different renderer.');
         }
 
@@ -1527,6 +1591,7 @@ async function main() {
         }
 
         const outputs = {};
+        const headCalibration = {};
         let missingBones = [];
         let missingExpressions = [];
         const expressionDeltas = {};
@@ -1684,6 +1749,30 @@ async function main() {
               { side: 'right', yaw: -90, span: sideHeadSpan, tz: sideHeadTargetZ },
               { side: 'back', yaw: 180, span: frontHeadSpan, tz: hCenter.z },
             ];
+
+            // Measure the neutral skin only, excluding eye/mouth primitives and hair.
+            // Keep the orthographic camera and all visible color renders unchanged.
+            const faceSurfaces = new Set();
+            const facePoints = [];
+            for (const obj of hostMeshes) {
+              if (outlineMeshes.has(obj) || !/^(?:face|head)(?:_?skin)?(?:_?\d+)?$/i.test(normTokens(obj.name))) continue;
+              faceSurfaces.add(obj);
+              const count = obj.geometry.getAttribute('position')?.count ?? 0;
+              for (let i = 0; i < count; i++) {
+                facePoints.push(obj.getVertexPosition(i, new THREE.Vector3()).applyMatrix4(obj.matrixWorld));
+              }
+            }
+            const chin = findAnteriorChin(facePoints);
+            if (chin) {
+              for (const v of headViews) {
+                const yaw = v.yaw * Math.PI / 180;
+                const x = (chin.x - hCenter.x) * Math.cos(yaw) - (chin.z - v.tz) * Math.sin(yaw);
+                const chinX = 0.5 + x / v.span, chinY = 0.5 + (headFrameTargetY - chin.y) / v.span;
+                if (chinX > 0 && chinX < 1 && chinY > 0 && chinY < 1) {
+                  headCalibration['head_' + v.side] = { chinX, chinY, spanMm: v.span * 1000 };
+                }
+              }
+            }
 
             try {
               renderer.shadowMap.enabled = false;
@@ -1863,6 +1952,29 @@ async function main() {
                     );
                   };
                   mat.customProgramCacheKey = () => 'semantic-alpha-mask';
+                }
+                // Classify the recessed neck behind a V-shaped jaw without removing
+                // depth or changing the color render, eye, or hair materials.
+                if (chin && faceSurfaces.has(obj) && rgb[0] === 0 && rgb[1] === 1) {
+                  const compile = mat.onBeforeCompile;
+                  const key = mat.customProgramCacheKey();
+                  mat.customProgramCacheKey = () => key + '-neck-id';
+                  mat.onBeforeCompile = (shader, renderer) => {
+                    compile.call(mat, shader, renderer);
+                    shader.uniforms.neckRing = { value: new THREE.Vector4(chin.left, chin.right, chin.neckFront, chin.y) };
+                    shader.vertexShader = 'varying vec3 faceWorld;\n' + shader.vertexShader.replace(
+                      '#include <project_vertex>',
+                      '#include <project_vertex>\nfaceWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+                    );
+                    shader.fragmentShader = 'varying vec3 faceWorld;\nuniform vec4 neckRing;\n' +
+                      shader.fragmentShader.replace('#include <color_fragment>', `
+                        #include <color_fragment>
+                        bool overRing = faceWorld.x >= neckRing.x && faceWorld.x <= neckRing.y;
+                        float aboveChin = faceWorld.y - neckRing.w;
+                        if (aboveChin < 0.0 || (overRing && faceWorld.z <= neckRing.z &&
+                            aboveChin < 0.2 * (neckRing.y - neckRing.x))) diffuseColor.rgb = vec3(0.25);
+                      `);
+                  };
                 }
                 semanticMats.push(mat);
                 return mat;
@@ -2892,6 +3004,7 @@ async function main() {
           modes: modesToRun,
           renderDevice,
           files: outputs,
+          headCalibration,
           bounds: {
             height: Number(size.y.toFixed(4)),
             width: Number(size.x.toFixed(4)),
@@ -2922,7 +3035,14 @@ async function main() {
         headFrameMode: opts.headFrameMode,
         hairSegmentList: opts.hairSegmentList,
       }
-    );
+      ),
+      new Promise((_, reject) => {
+        evalTimer = setTimeout(
+          () => reject(new Error(`Browser evaluation timed out after ${opts.evalTimeoutMs}ms`)),
+          opts.evalTimeoutMs
+        );
+      }),
+    ]).finally(() => clearTimeout(evalTimer));
 
     qaReport.modes = result.modes;
     if (opts.software) qaReport.softwareRenderer = result.renderDevice || 'unidentified';
@@ -2941,14 +3061,23 @@ async function main() {
       qaReport.errors.push('WebGL context lost during rendering');
     }
 
-    for (const [fname, b64] of Object.entries(result.files)) {
-      if (!b64) continue;
+    const fileEntries = Object.entries(result.files).filter(([, b64]) => Boolean(b64));
+    const dirs = new Set(fileEntries.map(([fname]) => path.dirname(path.join(opts.out, fname))));
+    await Promise.all([...dirs].map(d => fs.mkdir(d, { recursive: true })));
+    await Promise.all(fileEntries.map(async ([fname, b64]) => {
       const outPath = path.join(opts.out, fname);
-      await fs.mkdir(path.dirname(outPath), { recursive: true });
-      await fs.writeFile(outPath, Buffer.from(b64, 'base64'));
-      qaReport.files.push(fname);
+      const bytes = Buffer.from(b64, 'base64');
+      await fs.writeFile(outPath, bytes);
+      const view = fname.replace(/^masks\//, '').replace(/\.png$/, '');
+      if (result.headCalibration[view]) {
+        qaReport.headCalibration ??= {};
+        const entry = qaReport.headCalibration[view] ??= result.headCalibration[view];
+        const key = fname.startsWith('masks/') ? 'maskSha256' : 'sha256';
+        entry[key] = createHash('sha256').update(bytes).digest('hex');
+      }
       console.log(`Saved ${displayPath(outPath)}`);
-    }
+    }));
+    qaReport.files.push(...fileEntries.map(([fname]) => fname));
 
     for (const w of qaReport.warnings) console.warn(`[warn] ${w}`);
     console.log(

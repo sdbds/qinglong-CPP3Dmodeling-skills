@@ -156,6 +156,9 @@ inline double hash21(int ix, int iy, int seed) {
 }
 
 inline double vnoise(double x, double y, int seed) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return 0.0;
+    if (std::abs(x) > 1e6) x = std::fmod(x, 1e6);
+    if (std::abs(y) > 1e6) y = std::fmod(y, 1e6);
     int ix = int(std::floor(x));
     int iy = int(std::floor(y));
     double fx = x - double(ix);
@@ -169,6 +172,9 @@ inline double vnoise(double x, double y, int seed) {
 
 // Single-pass value noise + exact analytical partial derivatives (d/dx, d/dy)
 inline double vnoiseGrad(double x, double y, int seed, double& dnx, double& dny) {
+    if (!std::isfinite(x) || !std::isfinite(y)) { dnx = 0.0; dny = 0.0; return 0.0; }
+    if (std::abs(x) > 1e6) x = std::fmod(x, 1e6);
+    if (std::abs(y) > 1e6) y = std::fmod(y, 1e6);
     int ix = int(std::floor(x));
     int iy = int(std::floor(y));
     double fx = x - double(ix);
@@ -238,7 +244,8 @@ inline vector<V> computeVertexNormals(const Mesh& m) {
     int nWeld = 0;
     for (int i = 0; i < nv; ++i) {
         const V& pt = m.p[size_t(i)];
-        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) ||
+            std::abs(pt.x) > 1e11 || std::abs(pt.y) > 1e11 || std::abs(pt.z) > 1e11) {
             v2w[size_t(i)] = nWeld++;
             continue;
         }

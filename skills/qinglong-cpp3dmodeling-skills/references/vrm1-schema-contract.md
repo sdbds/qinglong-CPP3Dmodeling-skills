@@ -1,6 +1,6 @@
 # VRM 1.0, MToon + PBR & Expression Schema Contract
 
-Reference contract for native C++ glTF 2.0 / VRM 1.0 serialization (`src/export_vrm.cpp`), skeleton design (`src/skeleton_template.hpp`), facial morphs (`src/expressions_template.hpp`), and texture baking (`src/bake.cu`).
+Reference contract for native C++ glTF 2.0 / VRM 1.0 serialization (`src/export_vrm.cpp`), skeleton design (`src/skeleton_template.hpp`), facial morphs (`src/expressions_template.hpp`), and texture baking (`src/bake.cu`, or `src/bake.cpp` on CPU).
 
 ---
 
@@ -70,7 +70,7 @@ Every character MUST define all **54 standard Humanoid bones** under `extensions
 
 Every material MUST populate **both** `pbrMetallicRoughness` **and** `extensions.VRMC_materials_mtoon`.
 
-### Texture Channel Roles (`bake.cu`)
+### Texture Channel Roles (`src/bake.cu` or `src/bake.cpp` on CPU)
 1. **`BaseColor` (sRGB PNG)**: Strictly **de-lit** local albedo + patterns/seams/blush/iris. Zero baked directional light, view-fixed specular, or T-pose cast shadows.
 2. **`Shade` (sRGB PNG)**: Stylized shadow palette bound to `VRMC_materials_mtoon.shadeMultiplyTexture`. Because `Shade` already encodes the full shadow tint, set **`shadeColorFactor: [1.0, 1.0, 1.0]`** (do NOT multiply a second darkening factor like `[0.85, 0.85, 0.90]` on top of a pre-shaded texture!).
 3. **`Normal` (Linear RGB PNG)**: MikkTSpace / glTF 2.0 tangent-space normal map (`+X = +u` right, `+Y = +v` down in glTF top-left UV coordinates—aligned with MikkTSpace bitangent `B = w * (N × T)`—and `+Z` out).

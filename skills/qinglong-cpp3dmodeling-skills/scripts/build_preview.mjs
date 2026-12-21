@@ -492,11 +492,7 @@ async function main() {
   const noticeHeader = notices.length
     ? '/*\n' + notices.join('\n').replaceAll('*/', '* /').replace(/<!--/g, '<! --').replace(/-->/g, '-- >') + '\n*/\n'
     : '';
-  const bundledCode = bundle.outputFiles[0].text.replace(
-    /\/\*![\s\S]*?\*\//g,
-    c => c.replace(/<!--/g, '<! --').replace(/-->/g, '-- >')
-  );
-  const script = noticeHeader + bundledCode;
+  const script = noticeHeader + bundle.outputFiles[0].text;
   const safeTitle = title.replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
   const safeScript = escapeInlineScript(script);
   const safeB64 = model.toString('base64');

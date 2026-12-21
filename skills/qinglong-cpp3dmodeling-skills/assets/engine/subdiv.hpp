@@ -806,17 +806,17 @@ struct Mesh {
             }
         }
         vector<int> omitAxis(n,-1);
-        int tris=8*n;
+        int64_t tris=int64_t(8)*int64_t(n);
         double largest=0;
         for(const auto& [e,band]:candidates){
-            if(tris<=budget)break;
+            if(tris<=int64_t(budget))break;
             bool clash=false;
             for(auto [q,ax]:band){
                 if(omitAxis[q]>=0){clash=true;break;}
             }
             if(clash)continue;
             for(auto [q,ax]:band)omitAxis[q]=ax;
-            tris-=int(band.size())*4;
+            tris-=int64_t(band.size())*int64_t(4);
             largest=e;
         }
         auto mergeCrease=[&](int a,int mid,int b){
@@ -1149,11 +1149,11 @@ inline void cord(Mesh& m,const vector<V>& path,vector<double> radius,int n=6,boo
         const Loop& last=g.back();
         const Loop& first=g.front();
         int bestShift=0;
-        double bestCost=1e30;
+        double bestCost=std::numeric_limits<double>::infinity();
         for(int sh=0;sh<n;++sh){
             double cost=0.0;
             for(int j=0;j<n;++j)cost+=mag2(m.p[last[j]]-m.p[first[(j+sh)%n]]);
-            if(cost<bestCost){bestCost=cost;bestShift=sh;}
+            if(std::isfinite(cost)&&cost<bestCost){bestCost=cost;bestShift=sh;}
         }
         Loop aligned(n);
         for(int j=0;j<n;++j)aligned[j]=first[(j+bestShift)%n];

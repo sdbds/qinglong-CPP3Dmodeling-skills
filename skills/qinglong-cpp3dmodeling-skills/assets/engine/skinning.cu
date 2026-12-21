@@ -589,19 +589,18 @@ bool transferWeightsWithGpuRefCUDA(
         (void)cudaGetLastError();
         return false;
     }
-    // Guard against stale handle pointers after cudaDeviceReset()
-    if (!isValidDevicePtrOnDevice(handle->dSrc, curDev) ||
-        !isValidDevicePtrOnDevice(handle->dSrcJ, curDev) ||
-        !isValidDevicePtrOnDevice(handle->dSrcW, curDev)) {
-        return false;
-    }
-
     auto& bufs = getThreadLocalSkinBuffers();
     const size_t szDst  = size_t(nDst) * 3u * sizeof(float);
     const size_t szOutJ = size_t(nDst) * 4u * sizeof(uint16_t);
     const size_t szOutW = size_t(nDst) * 4u * sizeof(float);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
+        // Guard against stale handle pointers after cudaDeviceReset() (re-checked on retry)
+        if (!isValidDevicePtrOnDevice(handle->dSrc, curDev) ||
+            !isValidDevicePtrOnDevice(handle->dSrcJ, curDev) ||
+            !isValidDevicePtrOnDevice(handle->dSrcW, curDev)) {
+            return false;
+        }
         bufs.bindAndValidateDevice(curDev);
         cudaError_t allocErr = cudaSuccess;
         if (!bufs.ensureSentinel(&allocErr) ||
@@ -636,7 +635,7 @@ bool transferWeightsWithGpuRefCUDA(
                     const float sig = (sigmaMm > 2.0f) ? sigmaMm : 2.0f;
                     const float inv2Sig2 = 0.5f / (sig * sig);
                     const int block = kSkinTileSize;
-                    const int grid = (nDst + block - 1) / block;
+                    const int grid = static_cast<int>((size_t(nDst) + size_t(block) - 1u) / size_t(block));
                     kTransferWeightsSurface<<<grid, block, 0, stream.handle>>>(
                         bufs.dDst, nDst,
                         handle->dSrc, handle->dSrcJ, handle->dSrcW, handle->nSrc,
@@ -740,7 +739,7 @@ bool transferWeightsGpuCUDA(
                     const float sig = (sigmaMm > 2.0f) ? sigmaMm : 2.0f;
                     const float inv2Sig2 = 0.5f / (sig * sig);
                     const int block = kSkinTileSize;
-                    const int grid = (nDst + block - 1) / block;
+                    const int grid = static_cast<int>((size_t(nDst) + size_t(block) - 1u) / size_t(block));
                     kTransferWeightsSurface<<<grid, block, 0, stream.handle>>>(
                         bufs.dDst, nDst,
                         bufs.dSrc, bufs.dSrcJ, bufs.dSrcW, nSrc,

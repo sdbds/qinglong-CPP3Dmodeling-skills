@@ -34,6 +34,7 @@ if ($command) {
         $archive = [IO.Path]::GetTempFileName()
         try {
             Write-Host "Downloading uv $version from Astral..."
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive -TimeoutSec 180
             if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $sha256) {
                 throw 'uv checksum mismatch. No executable was installed.'
@@ -65,7 +66,7 @@ if (Test-Path -LiteralPath $managed -PathType Leaf) {
     if ($LASTEXITCODE) { throw 'Could not install the QA packages.' }
 }
 $check = @'
-import sys, numpy, PIL
+import sys, numpy, PIL, scipy
 assert sys.version_info >= (3, 11) and sys.prefix != sys.base_prefix
 assert numpy.lib.NumpyVersion(numpy.__version__) >= '1.24.0'
 assert tuple(map(int, PIL.__version__.split('.')[:2])) >= (13, 0)
@@ -73,4 +74,4 @@ print('Python', sys.version.split()[0], 'Pillow', PIL.__version__)
 '@
 & $python -I -B -c $check
 if ($LASTEXITCODE) { throw 'QA dependencies missing. Keep your existing .venv and choose a clean workspace.' }
-Write-Host 'Ready. In the workspace, run .\.venv\Scripts\Activate.ps1 before starting Codex.'
+Write-Host 'Ready. In the workspace, run .\.venv\Scripts\Activate.ps1 before running the avatar pipeline.'

@@ -1,8 +1,10 @@
 """Shared constants, reference prior/anchor loading, crown estimation, and headwear coverage for face likeness QA."""
 
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -35,6 +37,24 @@ def calc_iou(a, b):
 
 def load_rgb_fg_holefilled(path, bg_tol=16.0):
     return load_rgb_fg(path, bg_tol=bg_tol, detect_interior_pockets=False)
+
+
+def load_head_calibration(render_path, view, mask_path=None):
+    """Use projected landmarks only for the exact pixels recorded by the verifier."""
+    report = Path(render_path).parent / "verify_report.json"
+    if not report.is_file():
+        return None
+    try:
+        camera = json.loads(report.read_text(encoding="utf-8-sig"))["headCalibration"][view]
+        x, y, span = (float(camera[k]) for k in ("chinX", "chinY", "spanMm"))
+        if not (0 < x < 1 and 0 < y < 1 and 0 < span < math.inf):
+            return None
+        for key, file in (("sha256", render_path), ("maskSha256", mask_path)):
+            if file and camera[key] != hashlib.sha256(Path(file).read_bytes()).hexdigest():
+                return None
+        return x, y, span
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
 
 
 def load_semantic_mask_aligned(mask_path, target_hw):

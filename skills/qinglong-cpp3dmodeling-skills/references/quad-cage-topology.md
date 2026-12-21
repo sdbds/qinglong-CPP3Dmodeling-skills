@@ -112,4 +112,4 @@ Never hand-guess outfit colors, prints, or stitch positions with solid hex fills
    - `stampCrossEmblem()` (crisp gothic/military crosses & heraldic marks),
    - `stampLaceScallop()` (scalloped lace trim edges),
    - `stampMottledPattern()` (organic tie-dye/camo/watercolor fabric prints).
-4. **Dilate UV Seams & Export**: Always finish with **`dilateAtlasSeams(canvas, 16)`** (fast frontier BFS extending island border colors/normals/ORM `16 px` into UV gutters so mipmaps NEVER produce black/white seam halos!) and **`exportCanvasPngs(canvas, prefix)`** (atomic WIC PNG export). Verify immediately with `check_textures.py` and inspect `stage4_garment_closeups.png` + `texture_atlas_review.png`.
+4. **Dilate UV Seams & Export**: Always finish with **`dilateAtlasSeams(canvas, 16)`** (fast frontier BFS extending island border colors/normals/ORM `16 px` into UV gutters so mipmaps NEVER produce black/white seam halos!) and **`exportCanvasPngs(canvas, prefix)`** (atomic PNG export: WIC on Windows, libpng on POSIX). Verify immediately with `check_textures.py` and inspect `stage4_garment_closeups.png` + `texture_atlas_review.png`.

@@ -473,7 +473,8 @@ def _safe_pca_primary_axis(pts, fallback):
     return (ctr if np.all(np.isfinite(ctr)) else None), fb
 
 
-def analyze_body_topology(wpos, qedges, bone_pos_map, forward_sign=1.0, has_separate_face=None, is_headless_hint=None):
+def analyze_body_topology(wpos, qedges, bone_pos_map, forward_sign=1.0, has_separate_face=None,
+                          is_headless_hint=None, joint_positions=None):
     """Evaluate joint ring counts, shoulder/pelvis oblique redirect flow, and sagittal S-curve telemetry."""
     if len(wpos) < 300 or len(qedges) == 0:
         return {}
@@ -483,9 +484,11 @@ def analyze_body_topology(wpos, qedges, bone_pos_map, forward_sign=1.0, has_sepa
     x_mid = float(np.median(p[:, 0]))
     p[:, 0] -= x_mid
 
-    bmap = {}
-    for k, v in (bone_pos_map or {}).items():
-        bmap[k] = np.array([float(v[0]) * forward_sign - x_mid, float(v[1]), float(v[2]) * forward_sign], dtype=np.float64)
+    def body_space(positions):
+        return {k: np.array([float(v[0]) * forward_sign - x_mid, float(v[1]), float(v[2]) * forward_sign])
+                for k, v in positions.items()}
+
+    bmap = body_space(bone_pos_map or {})
 
     ymin, ymax = float(p[:, 1].min()), float(p[:, 1].max())
     bh = ymax - ymin
@@ -628,6 +631,8 @@ def analyze_body_topology(wpos, qedges, bone_pos_map, forward_sign=1.0, has_sepa
             res["hip_oblique"] = round(float(np.mean((ang >= 18.0) & (ang <= 72.0))), 3)
 
     # 3. Joint loop density at Elbows, Wrists, Knees, Ankles along true bone/PCA axes
+    if joint_positions:
+        bmap = body_space(joint_positions)
     joint_rings = {}
     band_half_base = 0.042 * max(h_ratio, 0.70 * w_scale)
     chest_hw_safe = min(chest_hw, 1.35 * torso_hw)

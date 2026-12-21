@@ -346,6 +346,7 @@ void writeGLB(const string& file, const Parts& parts) {
                 if (!std::isfinite(fc)) {
                     throw std::runtime_error(m.name + " vertex overflows float32 at " + to_string(i));
                 }
+                if (fc == 0.0f) fc = 0.0f;
                 pos.push_back(fc);
                 mn[axis] = (std::min)(mn[axis], fc);
                 mx[axis] = (std::max)(mx[axis], fc);

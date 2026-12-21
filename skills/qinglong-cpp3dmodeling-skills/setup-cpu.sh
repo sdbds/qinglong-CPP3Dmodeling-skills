@@ -12,7 +12,8 @@ fi
 skill=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 case "$(uname -s)" in Linux|Darwin) ;; *) die "Use setup-uv.ps1 on Windows." ;; esac
 for cmd in "${CC:-cc}" "${CXX:-c++}" pkg-config node npm; do
-    command -v "$cmd" >/dev/null || die "Missing prerequisite: $cmd"
+    cmd_bin=${cmd%% *}
+    command -v "$cmd_bin" >/dev/null || die "Missing prerequisite: $cmd_bin"
 done
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' || die "Node.js 22+ required."
 pkg-config --atleast-version=1.6 libpng || die "Install libpng 1.6 development files."
@@ -22,7 +23,12 @@ CDPATH= cd -- "$1"
 work=$(pwd -P)
 mkdir input views config build state output
 cp -R "$skill/assets/engine" src
-cp -R "$skill/scripts" tools
+mkdir -p tools
+for item in "$skill/scripts"/* "$skill/scripts"/.[!.]* "$skill/scripts"/..?*; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    [ "$(basename -- "$item")" = node_modules ] && continue
+    cp -R "$item" tools/
+done
 sh "$skill/setup-uv.sh" "$work"
 npm install --prefix tools --ignore-scripts --no-fund --no-audit
 if [ "$system_deps" = yes ]; then

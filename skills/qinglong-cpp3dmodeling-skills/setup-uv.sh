@@ -24,6 +24,11 @@ install_uv() (
         aarch64-unknown-linux-musl) sha=d08c08b82cdcaf2bd3d928ffe844d3558dda53f90066db6ef9174157cc763252 ;;
         *) die "Install uv for $target and rerun." ;;
     esac
+    command -v curl >/dev/null 2>&1 || die 'Missing prerequisite: curl'
+    command -v tar >/dev/null 2>&1 || die 'Missing prerequisite: tar'
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        die 'Missing prerequisite: sha256sum or shasum'
+    fi
     umask 077
     mkdir -p "$bin"
     temp=$(mktemp -d "$bin/download.XXXXXXXX")
@@ -71,7 +76,7 @@ if [ -f "$managed" ]; then
     "$uv" --quiet pip install --python "$python" 'numpy==2.2.6' 'Pillow==13.0.0' 'scipy==1.15.2'
 fi
 "$python" -I -B - <<'PY'
-import sys, numpy, PIL
+import sys, numpy, PIL, scipy
 assert sys.version_info >= (3, 11) and sys.prefix != sys.base_prefix
 assert numpy.lib.NumpyVersion(numpy.__version__) >= '1.24.0'
 assert tuple(map(int, PIL.__version__.split('.')[:2])) >= (13, 0)

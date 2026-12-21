@@ -493,7 +493,7 @@ def evaluate_gates(info, stage, is_vrm_ext=False, anatomy_mode="full", hair_styl
                 warn(f"All {len(info['outlined_colors'])} outlined materials share one identical outlineColorFactor {next(iter(unique_cols))} — tint outlines per material!")
         if info["height_m"] > 1.2 and info["shoe_len_m"] > info["height_m"] * 0.155:
             warn(f"Footwear/foot Z-length looks oversized: {info['shoe_len_m'] * 100:.1f} cm ({100 * info['shoe_len_m'] / info['height_m']:.1f}% of height; anime female target ~12.5-14.5%)")
-        if (vrm_required or info["mtoon_materials"] > 0) and info["mtoon_materials"] > 0 and "VRMC_materials_mtoon" not in info["extensions_used"]:
+        if info["mtoon_materials"] > 0 and "VRMC_materials_mtoon" not in info["extensions_used"]:
             fail("VRMC_materials_mtoon is used by materials but missing from top-level extensionsUsed")
 
     # --- Stage >= 5: 54-Bone Humanoid Rig, Skinning & SpringBones ---

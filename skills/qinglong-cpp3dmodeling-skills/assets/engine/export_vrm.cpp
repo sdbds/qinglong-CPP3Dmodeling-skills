@@ -1973,6 +1973,8 @@ void serializeContainer(const string& outPath, const VrmScene& scene, PreparedVr
             }
 
             // P1-3 / P2-1: Emit lookAt.type="bone" iff both leftEye and rightEye humanoid bones exist; else "expression".
+            // Per VRM 1.0 spec, outputScale is in degrees for type="bone" and a normalized weight multiplier (1.0) for type="expression".
+            const double effectiveOutScale = hasEyeBones ? outScale : 1.0;
             json lookAt = {
                 {"offsetFromHeadBone", {
                     scene.expressions.lookAtOffsetFromHeadM.x,
@@ -1980,10 +1982,10 @@ void serializeContainer(const string& outPath, const VrmScene& scene, PreparedVr
                     scene.expressions.lookAtOffsetFromHeadM.z
                 }},
                 {"type", hasEyeBones ? "bone" : "expression"},
-                {"rangeMapHorizontalInner", {{"inputMaxValue", 90.0}, {"outputScale", outScale}}},
-                {"rangeMapHorizontalOuter", {{"inputMaxValue", 90.0}, {"outputScale", outScale}}},
-                {"rangeMapVerticalDown",    {{"inputMaxValue", 90.0}, {"outputScale", outScale}}},
-                {"rangeMapVerticalUp",      {{"inputMaxValue", 90.0}, {"outputScale", outScale}}}
+                {"rangeMapHorizontalInner", {{"inputMaxValue", 90.0}, {"outputScale", effectiveOutScale}}},
+                {"rangeMapHorizontalOuter", {{"inputMaxValue", 90.0}, {"outputScale", effectiveOutScale}}},
+                {"rangeMapVerticalDown",    {{"inputMaxValue", 90.0}, {"outputScale", effectiveOutScale}}},
+                {"rangeMapVerticalUp",      {{"inputMaxValue", 90.0}, {"outputScale", effectiveOutScale}}}
             };
 
             json vrmcVrm = {
@@ -2569,7 +2571,8 @@ void writeVrmAndGlb(const string& vrmPath, const string& glbPath, const VrmScene
                                          previous.path.u8string() + " (" + err.what() + ")");
             }
         } else {
-            fs::remove(dstVrm);
+            std::error_code ec;
+            fs::remove(dstVrm, ec);
         }
         throw;
     }

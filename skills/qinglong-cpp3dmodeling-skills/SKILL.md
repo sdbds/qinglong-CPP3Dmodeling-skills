@@ -43,6 +43,8 @@ QA comparisons default to aligned crossfades with an optional wipe. Distinguish 
 | `references/quad-cage-topology.md` | Stage 3–4 | Welded quad-cage anatomy, multi-archetype head/body/hair rules, layered clearances, resolution-tiered atlases (`<= 35 MiB`), de-lit CPU/CUDA baking. |
 | `references/vrm1-schema-contract.md` | Stage 4–7 | glTF 2.0 / VRM 1.0 container rules, canonical naming contract, 54 bones, dual PBR + MToon 1.0 template, 26 `EA_*` → 36 VRM expressions, SpringBones, Meta. |
 | `references/qa-gates-and-checklist.md` | Stage 3–8 | Exact 5-layer quantitative gate thresholds, multi-archetype CLI knobs (chibi, dark skin, monochrome, hats, A-pose, capes), 12-Point Visual Checklist, Anti-Overcorrection Table, escalation rules. |
+| `references/cpu.md` | Setup, Stage 3–8 (CPU) | Portable CPU profile setup (Linux/macOS/Windows CPU), headless SwiftShader validation, `run_cpu.py`, and clearance-skip disclosure policy. |
+| `references/face-priors.md` | Stage 2, 3A | Stage 3A pre-hair bare-face contour contract, `views.head_front.contours` schema, `check_face_priors.py` CLI, and blocking rules. |
 
 ---
 
@@ -119,9 +121,10 @@ Read `references/engine-and-cli.md` and `references/quad-cage-topology.md`. Copy
    - **Body (`src/body_mesh.hpp`)**: Build watertight `Body` using `subdiv.hpp` + `topology_kit.hpp` (`buildShoulderSpiralBranch`, `buildPelvisBriefsBranch`, **`carveSymmetricChestHoles()`** leaving `sternumGapCols >= 1` around `X = 0` + `makeBustPreset()` + circular-teardrop **`insetChestLoops()`** — NEVER punch chest holes touching `X = 0` or extrude rectangular chest bricks!, `addJointFlexRings`, `evalSagittalSpineOffsetMm`, `makeIsotropicCloth` / `splitLongBands`, `gridCap` / `quadEllipsoid`) + **`hand_template.hpp`** (`attachToBody()` welded to a 16-vert forearm ring before unified `body.subdivide(1)`) + bare feet, top neck ring matched to `HeadPack::neckBottomLoop`, plus modular seam-welded garments (`Top`, `Bottom`, `Outerwear`, `Gloves`, `Socks`, `Shoes`, `Accessories`) with per-layer clearances. For CUDA run `clearance.cu` (`0` surface intersections AND `0` interior buried penetrations). Verify asymmetric panel `[minX, maxX]` handedness (`u_back = π - u_front`, never `u_front + π`). Export `build/stage3_body.glb`.
 3. **Assembled Clay Export**: Export combined (unwelded `Face` + `Body` + hair + garments) `build/stage3_assembled.glb` via `export_glb.cpp::writeGLB` (supports open neck on `Face` and preserves populated UVs).
 4. **Gate 3 Verification**:
-   - `python -B tools/audit_avatar.py build/stage3_assembled.glb --stage 3` (automatically runs `check_topology.py` T1–T6 plus hair voxel-blob, eye bulge wrap, and floating lash audits; also run on `stage3_head.glb` / `stage3_body.glb`).
+   - `python -B tools/audit_avatar.py build/stage3_assembled.glb --stage 3 [--anatomy-mode full|culled] [--hair-style layered|volumetric-cloud]` (automatically runs `check_topology.py` T1–T6 plus hair voxel-blob, eye bulge wrap, and floating lash audits; also run on `stage3_head.glb` / `stage3_body.glb`).
    - Single-session renders (add `--head-only-portrait` if `views/head_*.png` omit shoulders; default `--head-frame-mode auto` prevents cropping fluffy manes/wide animal ears when `--head-only-portrait` is set, or pass `--head-frame-mode full`):
      `node tools/verify_avatar.mjs build/stage3_assembled.glb --mode clay,ortho,strip --out build/qa/stage3`
+   - Once `verify_avatar.mjs` finishes, the read-only Python checks below (`check_silhouette.py`, `check_face_likeness.py`, and `check_textures.py`) can be run in parallel:
    - `python -B tools/check_silhouette.py --views-dir views --renders-dir build/qa/stage3 --height-m <H> --head-height-m <HH> --out-dir build/qa/stage3/silhouette` (optional `--conflicts config/traits.json` only for Case B; optional `--pose apose` if reference is A-pose).
    - `python -B tools/check_face_likeness.py --views-dir views --renders-dir build/qa/stage3 --masks-dir build/qa/stage3/masks --traits config/traits.json --anchors config/face_anchors.json --head-height-m <HH> --allow-clay --out-dir build/qa/stage3/face_likeness`
    - When `config/garment_details.json` is authored, also run Stage 3 structural motif check (catches missing 3D collars, belts, straps, buckles, and crosses BEFORE Stage 4 texturing!):
@@ -147,9 +150,9 @@ Read `references/vrm1-schema-contract.md`.
    For this rest-pose preview, use temporary `skinRigid` bindings (eyes to their eye bones, head parts to head, body to hips) and `matchNeckSeamWeights`. Replace preview weights in Stage 5. Use `writeVrmAndGlb` for `build/stage4_assembled.vrm` and `build/stage4_assembled.glb`, then build the offline viewer:
    `node tools/build_preview.mjs build/stage4_assembled.vrm views/stage4_preview.html` (uses the merged Stage 4 VRM, where `Hair_Dynamic`/`Hair_Inner`/`Hair_Cards` group under `后发` — disabling `前发`/`侧发` — while `Headwear_*`/`TieCuff`/hair accessories remain toggleable under `呆毛/头饰`, and `--hair-segments back` or `none` hides `'top'` headwear/accessories too; use `build/stage3_hair_4parts.glb` for per-segment 4-way hair toggling).
 5. **Gate 4 Verification**:
-   - `python -B tools/audit_avatar.py build/stage4_assembled.vrm --stage 4`
+   - `python -B tools/audit_avatar.py build/stage4_assembled.vrm --stage 4 [--anatomy-mode full|culled] [--hair-style layered|volumetric-cloud]`
    - `node tools/verify_avatar.mjs build/stage4_assembled.vrm --mode ortho,stage4 --out build/qa/stage4` (add `--head-only-portrait` if `views/head_*.png` omit shoulders; outputs 8 ortho views, MSAA-free semantic masks, perspective FoV 38° turnaround + close-ups, Dynamic 3-Light Rotation Sheet, **zoomed 6-tile `stage4_garment_closeups.png`**, and `verify_report.json`).
-   - Run all **four** orthographic likeness & texture gates against `build/qa/stage4`:
+   - Run all **four** orthographic likeness & texture gates against `build/qa/stage4` (once `verify_avatar.mjs` finishes, these four read-only Python checks can be run in parallel):
      1. `python -B tools/check_silhouette.py --views-dir views --renders-dir build/qa/stage4 --height-m <H> --head-height-m <HH> --out-dir build/qa/stage4/silhouette`
      2. `python -B tools/check_face_likeness.py --views-dir views --renders-dir build/qa/stage4 --masks-dir build/qa/stage4/masks --traits config/traits.json --anchors config/face_anchors.json --head-height-m <HH> --out-dir build/qa/stage4/face_likeness`
      3. `python -B tools/check_body_likeness.py --views-dir views --renders-dir build/qa/stage4 --height-m <H> --out-dir build/qa/stage4/body_likeness`
@@ -159,19 +162,19 @@ Read `references/vrm1-schema-contract.md`.
 1. Reuse the Stage 4 skeleton (or reconstruct it from the same anatomy and snapped eye pivots). Add physics with `avatar::skeleton_template::applySpringBonesJson(skel, "config/springbones.json")`, then call `skel.validateVrm1Invariants()` again.
 2. Compute normalized `JOINTS_0`/`WEIGHTS_0` via built-in **`skinning.hpp` + `skinning.cu`** (`skinBodyAnatomical`, `skinFace`, `matchNeckSeamWeights`, GPU/CPU `transferWeightsFromSurface` for garments, `skinHairWithSpringChains`, `skinRigid` for 100%-rigid hardware helpers). Export `build/stage5_rigged.vrm` (and synchronized PBR `.glb` mirrors) using built-in **`export_vrm.hpp` / `export_vrm.cpp`** (`loadMaterialsJson`, `loadVrmMetaJson`, `writeVRM`, `writeVrmAndGlb` — with automatic glTF 2.0 sparse morph target encoding for compact facial blendshapes).
 3. **Gate 5**:
-   - `python -B tools/audit_avatar.py build/stage5_rigged.vrm --stage 5 [--anatomy-mode full|culled]`
+   - `python -B tools/audit_avatar.py build/stage5_rigged.vrm --stage 5 [--anatomy-mode full|culled] [--hair-style layered|volumetric-cloud]`
    - `node tools/verify_avatar.mjs build/stage5_rigged.vrm --mode rig,strip --out build/qa/stage5` (verifies `missingBones` for all 54 humanoid bones and zero blank frames in `verify_report.json`, while rendering live A-pose, overhead+elbow, 90° seated, spine twist, head turn, 5-finger fist, hip-sway SpringBone settlement, and posed/bare-body strips to `stage5_rig_stress.png` and `strip_bare_body.png` for visual inspection).
 
 ### Stage 6: 26-Key Decomposed Expressions (`EA_*` → 32 Required / 36 Total VRM Expressions)
 1. Generate all 26 cornea-safe `EA_*` morph targets and 32 required (+ 4 optional `look*`) VRM 1.0 expression bindings via built-in **`expressions_template.hpp`** (`fromHeadParams(hp, head)` + `buildDefaultExpressions(face, fp)`), customize any character-specific expressions on top, set `scene.exportExpressions = true`, and export via `export_vrm.cpp` (`VRMC_vrm.lookAt.type = "bone"` + mandatory `override* = "block"`). Stage 6 `--preserve-from` allows `VRMC_vrm.lookAt` authoring under `--preserve-scope non-face` and locks `lookAt` from Stage 7+.
 2. **Gate 6**:
-   - `python -B tools/audit_avatar.py build/stage6_expressive.vrm --stage 6 --preserve-from state/snapshots/stage-5/model.vrm`
+   - `python -B tools/audit_avatar.py build/stage6_expressive.vrm --stage 6 --preserve-from state/snapshots/stage-5/stage5_rigged.vrm`
    - `node tools/verify_avatar.mjs build/stage6_expressive.vrm --mode expressions --out build/qa/stage6` (verifies 0.5/1.0 weights, `lookUp/Down/Left/Right` gaze, `happy+blink` / `surprised+aa` override blocks, and non-zero pixel deltas in `verify_report.json`).
 
 ### Stage 7: VRMA Motion Test, VRM Meta & Atomic Release
 1. Populate `config/vrm_meta.json` (`authors` non-empty). Use `writeVrmAndGlb` for the candidate pair `build/stage7_release.{vrm,glb}`, not the live output paths.
 2. Run `node tools/verify_avatar.mjs build/stage7_release.vrm --mode motion --vrma <clip.vrma> --out build/qa/stage7` (omit `--vrma` only when testing built-in procedural walk; if `--vrma` is given, 0 clips/tracks fails non-zero).
-3. Run `python -B tools/audit_avatar.py build/stage7_release.vrm --stage 7 --preserve-from state/snapshots/stage-6/model.vrm --preserve-scope all` to freeze the approved facial morphs and bindings as well as the rig and materials. Verify `gltf_validator.json` has `0` errors and `verify_report.json` has `"ok": true`.
+3. Run `python -B tools/audit_avatar.py build/stage7_release.vrm --stage 7 --preserve-from state/snapshots/stage-6/stage6_expressive.vrm --preserve-scope all` to freeze the approved facial morphs and bindings as well as the rig and materials. Verify `gltf_validator.json` has `0` errors and `verify_report.json` has `"ok": true`.
 4. Promote only the verified `output/<Name>.vrm`, `output/<Name>.glb`, and `output/textures/*.png` with one publisher and rollback on failure. Commit `state/pipeline_state.json` last by atomic replacement. Readers needing a consistent snapshot must use the committed snapshot rather than observing two live renames. Retain previous canonical outputs if any gate fails.
 
 ### Stage 8 (Post-Completion): Scoped Free-Request Revisions

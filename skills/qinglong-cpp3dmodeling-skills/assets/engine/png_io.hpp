@@ -11,8 +11,11 @@
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <chrono>
+#include <thread>
 #else
 #include <png.h>
+#include <cerrno>
 #include <cstdlib>
 #include <unistd.h>
 #endif
@@ -313,9 +316,24 @@ inline void savePngRGBA(const std::string& path, int width, int height, const ui
         }
     } // All COM pointers released & temp file handle closed before atomic rename or error cleanup
 
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DWORD lastErr = 0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved = true;
+            break;
+        }
+        lastErr = GetLastError();
+        if (lastErr != ERROR_SHARING_VIOLATION && lastErr != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        if (attempt + 1 < 8) {
+            std::this_thread::sleep_for(std::chrono::milliseconds((std::min)(40, 10 + attempt * 5)));
+        }
+    }
+    if (!moved) {
         throw std::runtime_error("savePngRGBA: atomic MoveFileExW failed (Win32 error " +
-                                 std::to_string(GetLastError()) + ") for " + path);
+                                 std::to_string(lastErr) + ") for " + path);
     }
     tmpGuard.dismiss();
 }
@@ -337,8 +355,9 @@ inline ImageRGBA loadPngRGBA(const std::string& path) {
     auto& png = handle.image;
     if (!png_image_begin_read_from_file(&png, path.c_str()))
         throw std::runtime_error("loadPngRGBA: " + path + ": " + png.message);
-    if (!png.width || !png.height || png.width > png_detail::kMaxPngDimension ||
-        png.height > png_detail::kMaxPngDimension)
+    if (!png.width || !png.height ||
+        png.width > static_cast<png_uint_32>(png_detail::kMaxPngDimension) ||
+        png.height > static_cast<png_uint_32>(png_detail::kMaxPngDimension))
         throw std::runtime_error("loadPngRGBA: invalid dimensions in " + path);
     png.format = PNG_FORMAT_RGBA;
     ImageRGBA out{int(png.width), int(png.height), std::vector<uint8_t>(PNG_IMAGE_SIZE(png))};
@@ -375,9 +394,15 @@ inline void savePngRGBA(const std::string& path, int width, int height, const ui
     }
     const bool written = png_image_write_to_stdio(&png, fp, 0, withAlpha ? rgba : rgb.data(), 0, nullptr);
     const bool closed = std::fclose(fp) == 0;
-    if (!written || !closed || std::rename(temp.c_str(), path.c_str()) != 0) {
+    if (!written || !closed) {
         std::remove(temp.c_str());
         throw std::runtime_error("savePngRGBA: failed to write " + path + ": " + png.message);
+    }
+    if (std::rename(temp.c_str(), path.c_str()) != 0) {
+        const int savedErrno = errno;
+        std::remove(temp.c_str());
+        throw std::runtime_error("savePngRGBA: failed to rename temp file to " + path + ": " +
+                                 std::strerror(savedErrno));
     }
 }
 #endif

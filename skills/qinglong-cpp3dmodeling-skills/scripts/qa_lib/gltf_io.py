@@ -279,13 +279,13 @@ def read_accessor(gltf, bin_data, acc_idx, acc_cache=None):
             arr[sp_indices] = sp_values
 
     if norm:
-        if dt == np.uint8:
+        if ct_raw == 5121:
             arr = arr.astype(np.float32) / 255.0
-        elif dt == np.int8:
+        elif ct_raw == 5120:
             arr = np.maximum(arr.astype(np.float32) / 127.0, -1.0)
-        elif dt == np.uint16:
+        elif ct_raw == 5123:
             arr = arr.astype(np.float32) / 65535.0
-        elif dt == np.int16:
+        elif ct_raw == 5122:
             arr = np.maximum(arr.astype(np.float32) / 32767.0, -1.0)
 
     if acc_cache is not None:
@@ -303,7 +303,22 @@ def extract_primitive_triangles(gltf, bin_data, prim, n_verts, acc_cache=None):
     if mode not in (4, 5, 6):
         return None, mode
     if "indices" in prim and prim["indices"] is not None:
-        raw = read_accessor(gltf, bin_data, prim["indices"], acc_cache=acc_cache).astype(np.int64).reshape(-1)
+        idx_acc_i = prim["indices"]
+        if not is_int(idx_acc_i):
+            raise ValueError(f"Invalid primitive indices accessor index: {idx_acc_i!r}")
+        accs = gltf.get("accessors")
+        if not isinstance(accs, list) or idx_acc_i < 0 or idx_acc_i >= len(accs) or not isinstance(accs[idx_acc_i], dict):
+            raise ValueError(f"Primitive indices accessor {idx_acc_i} out of range or malformed")
+        idx_acc = accs[idx_acc_i]
+        if idx_acc.get("type") != "SCALAR":
+            raise ValueError(f"Primitive indices accessor {idx_acc_i} must have type 'SCALAR', got {idx_acc.get('type')!r}")
+        if idx_acc.get("normalized", False):
+            raise ValueError(f"Primitive indices accessor {idx_acc_i} must not be normalized")
+        if idx_acc.get("componentType") not in (5121, 5123, 5125):
+            raise ValueError(
+                f"Primitive indices accessor {idx_acc_i} has invalid componentType: {idx_acc.get('componentType')!r}"
+            )
+        raw = read_accessor(gltf, bin_data, idx_acc_i, acc_cache=acc_cache).astype(np.int64).reshape(-1)
     else:
         raw = np.arange(n_verts, dtype=np.int64)
 

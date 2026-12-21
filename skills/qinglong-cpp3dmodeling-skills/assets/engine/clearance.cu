@@ -1075,6 +1075,13 @@ __device__ uint32_t resolveSingleWitnessB(
         return winI;
     }
 
+    const double aMinX = fmin(a.p[0].x, fmin(a.p[1].x, a.p[2].x));
+    const double aMaxX = fmax(a.p[0].x, fmax(a.p[1].x, a.p[2].x));
+    const double aMinY = fmin(a.p[0].y, fmin(a.p[1].y, a.p[2].y));
+    const double aMaxY = fmax(a.p[0].y, fmax(a.p[1].y, a.p[2].y));
+    const double aMinZ = fmin(a.p[0].z, fmin(a.p[1].z, a.p[2].z));
+    const double aMaxZ = fmax(a.p[0].z, fmax(a.p[1].z, a.p[2].z));
+
     const int pBeg = partStart[targetPart];
     const int pEnd = partStart[targetPart + 1];
     double localBestD2 = DBL_MAX;
@@ -1101,6 +1108,17 @@ __device__ uint32_t resolveSingleWitnessB(
             }
             const float d2f = triTriDist2F(af, bf);
             if ((!same && d2f >= 38.0f) || (same && d2f >= 0.05f)) continue;
+        } else if (localBestJ != UINT32_MAX) {
+            const float4 blo = dLo[j];
+            const float4 bhi = dHi[j];
+            const double ex = 1e-6 * fmax(fabs(double(blo.x)), fabs(double(bhi.x))) + 1e-12;
+            const double ey = 1e-6 * fmax(fabs(double(blo.y)), fabs(double(bhi.y))) + 1e-12;
+            const double ez = 1e-6 * fmax(fabs(double(blo.z)), fabs(double(bhi.z))) + 1e-12;
+            const double gx = fmax(0.0, fmax(double(blo.x) - aMaxX, aMinX - double(bhi.x)) - ex);
+            const double gy = fmax(0.0, fmax(double(blo.y) - aMaxY, aMinY - double(bhi.y)) - ey);
+            const double gz = fmax(0.0, fmax(double(blo.z) - aMaxZ, aMinZ - double(bhi.z)) - ez);
+            const double aabbD2 = gx * gx + gy * gy + gz * gz;
+            if (aabbD2 > localBestD2) continue;
         }
         const T b = triangles[j];
         if (allowFar && same) {

@@ -840,6 +840,7 @@ __global__ void kPcgUpdateP(
 }
 
 // Single-block fused FP64 Jacobi-PCG for graphs with nNodes <= 2048 (zero per-iteration host syncs!)
+// Solves each channel independently with per-channel alpha/beta, convergence freeze, and stall reset.
 __global__ void kSolvePcgSingleBlock(
     int nNodes, int C, int itCap, double rtol2, bool normalize3,
     const int* __restrict__ rowPtr,
@@ -856,13 +857,24 @@ __global__ void kSolvePcgSingleBlock(
     float* __restrict__ outF,
     int* __restrict__ dStatus
 ) {
-    __shared__ double sRedA[256];
-    __shared__ double sRedB[256];
-    __shared__ double sAlpha, sBeta, sRzOld, sRzInit, sTol2;
-    __shared__ int    sDone;
+    __shared__ double sWarpA[8][6];
+    __shared__ double sWarpB[8][6];
+    __shared__ double sAlpha[6];
+    __shared__ double sBeta[6];
+    __shared__ double sPAp[6];
+    __shared__ double sRzOld[6];
+    __shared__ double sTol2[6];
+    __shared__ double sRzTol[6];
+    __shared__ double sTotalTol2;
+    __shared__ double sTotalRzTol;
+    __shared__ int    sChanDone[6];
+    __shared__ int    sAllDone;
+    __shared__ int    sStalledIters;
 
-    const int tid = threadIdx.x;
-    const int bdim = blockDim.x;
+    const int tid    = threadIdx.x;
+    const int bdim   = blockDim.x;
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
     const int nTotal = nNodes * C;
 
     // 1. Warm-start X0 & build diagonal preconditioner (skip self-loops)
@@ -884,8 +896,9 @@ __global__ void kSolvePcgSingleBlock(
     }
     __syncthreads();
 
-    // 2. Compute R0 = B_rhs - A * X0, Z0 = M^-1 R0, P0 = Z0, plus rz0 & r0Norm2
-    double localRz = 0.0, localR2 = 0.0;
+    // 2. Compute R0 = B_rhs - A * X0, Z0 = M^-1 R0, P0 = Z0, plus per-channel rz0 & r0Norm2
+    double localRz[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double localR2[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     for (int i = tid; i < nNodes; i += bdim) {
         int beg = rowPtr[i];
         int end = rowPtr[i + 1];
@@ -909,130 +922,239 @@ __global__ void kSolvePcgSingleBlock(
             double zv = id * ri[c];
             zBuf[base + c] = zv;
             pBuf[base + c] = zv;
-            localRz += ri[c] * zv;
-            localR2 += ri[c] * ri[c];
+            localRz[c] += ri[c] * zv;
+            localR2[c] += ri[c] * ri[c];
         }
     }
-    sRedA[tid] = localRz;
-    sRedB[tid] = localR2;
+    for (int c = 0; c < C; ++c) {
+        double wrz = warpSumDouble(localRz[c]);
+        double wr2 = warpSumDouble(localR2[c]);
+        if (lane == 0) {
+            sWarpA[warp][c] = wrz;
+            sWarpB[warp][c] = wr2;
+        }
+    }
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) { sRedA[tid] += sRedA[tid + s]; sRedB[tid] += sRedB[tid + s]; }
-        __syncthreads();
-    }
     if (tid == 0) {
-        sRzOld  = sRedA[0];
-        sRzInit = fmax(1e-12, sRedA[0]);
-        sTol2   = rtol2 * fmax(1e-6, sRedB[0]);
-        if (!isfinite(sRedA[0]) || !isfinite(sRedB[0])) {
-            atomicOr(dStatus, 1);
-            sDone = 1;
-        } else {
-            sDone = (sRzOld <= 1e-30 || sRedB[0] <= sTol2) ? 1 : 0;
+        double rzOldSum = 0.0;
+        double r0Norm2  = 0.0;
+        bool anyActive  = false;
+        bool anyBad     = false;
+        for (int c = 0; c < C; ++c) {
+            double rz0 = 0.0, r0 = 0.0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                rz0 += sWarpA[w][c];
+                r0  += sWarpB[w][c];
+            }
+            if (!isfinite(rz0) || !isfinite(r0)) {
+                atomicOr(dStatus, 1);
+                anyBad = true;
+                sRzOld[c]    = 0.0;
+                sTol2[c]     = 0.0;
+                sRzTol[c]    = 0.0;
+                sChanDone[c] = 1;
+                continue;
+            }
+            rzOldSum += rz0;
+            r0Norm2  += r0;
+            sRzOld[c] = rz0;
+            sTol2[c]  = rtol2 * fmax(1e-6 / double(C), r0);
+            sRzTol[c] = rtol2 * fmax(1e-12 / double(C), rz0);
+            const int done0 = (rz0 <= 1e-30 || r0 <= sTol2[c]) ? 1 : 0;
+            sChanDone[c] = done0;
+            if (!done0) anyActive = true;
         }
+        sTotalTol2    = rtol2 * fmax(1e-6, r0Norm2);
+        sTotalRzTol   = rtol2 * fmax(1e-12, rzOldSum);
+        sStalledIters = 0;
+        sAllDone      = (anyBad || !anyActive || rzOldSum <= 1e-30 || r0Norm2 <= sTotalTol2) ? 1 : 0;
     }
     __syncthreads();
 
     const int minIter = (itCap < 8) ? itCap : 8;
-    for (int it = 0; it < itCap && !sDone; ++it) {
-        // SpMV: ap = A * p and pAp = dot(p, ap)
-        double localPAp = 0.0;
+    for (int it = 0; it < itCap && !sAllDone; ++it) {
+        int activeChan[6];
+        for (int c = 0; c < C; ++c) activeChan[c] = (sChanDone[c] == 0) ? 1 : 0;
+
+        // SpMV: ap = A * p and per-channel pAp = dot(p, ap)
+        double localPAp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for (int i = tid; i < nNodes; i += bdim) {
             int beg = rowPtr[i];
             int end = rowPtr[i + 1];
             double aw = double(anchorW[i]);
             int base = i * C;
             double acc[6], pi[6];
-            for (int c = 0; c < C; ++c) { pi[c] = pBuf[base + c]; acc[c] = aw * pi[c]; }
+            for (int c = 0; c < C; ++c) {
+                if (!activeChan[c]) continue;
+                pi[c] = pBuf[base + c];
+                acc[c] = aw * pi[c];
+            }
             for (int e = beg; e < end; ++e) {
                 int j = colIdx[e];
                 if (j == i) continue;
                 double w = double(colW[e]);
                 int jb = j * C;
-                for (int c = 0; c < C; ++c) acc[c] += w * (pi[c] - pBuf[jb + c]);
-            }
-            for (int c = 0; c < C; ++c) {
-                apBuf[base + c] = acc[c];
-                localPAp += pi[c] * acc[c];
-            }
-        }
-        sRedA[tid] = localPAp;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) sRedA[tid] += sRedA[tid + s];
-            __syncthreads();
-        }
-        if (tid == 0) {
-            double pAp = sRedA[0];
-            if (!isfinite(pAp)) {
-                atomicOr(dStatus, 1);
-                sDone = 1;
-            } else if (!(pAp > 1e-30)) {
-                sDone = 1;
-            } else {
-                double alpha = sRzOld / pAp;
-                if (!isfinite(alpha)) {
-                    atomicOr(dStatus, 1);
-                    sDone = 1;
-                } else {
-                    sAlpha = alpha;
+                for (int c = 0; c < C; ++c) {
+                    if (!activeChan[c]) continue;
+                    acc[c] += w * (pi[c] - pBuf[jb + c]);
                 }
             }
+            for (int c = 0; c < C; ++c) {
+                if (!activeChan[c]) continue;
+                apBuf[base + c] = acc[c];
+                localPAp[c] += pi[c] * acc[c];
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            double wp = warpSumDouble(localPAp[c]);
+            if (lane == 0) sWarpA[warp][c] = wp;
         }
         __syncthreads();
-        if (sDone) break;
+        if (tid == 0) {
+            bool anyBad = false;
+            for (int c = 0; c < C; ++c) {
+                if (sChanDone[c] != 0) {
+                    sPAp[c]   = 0.0;
+                    sAlpha[c] = 0.0;
+                    continue;
+                }
+                double pAp = 0.0;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) pAp += sWarpA[w][c];
+                sPAp[c] = pAp;
+                if (!isfinite(pAp)) {
+                    atomicOr(dStatus, 1);
+                    anyBad = true;
+                    sAlpha[c] = 0.0;
+                } else if (sRzOld[c] > 1e-30 && pAp > 1e-30) {
+                    double a = sRzOld[c] / pAp;
+                    if (!isfinite(a)) {
+                        atomicOr(dStatus, 1);
+                        anyBad = true;
+                        sAlpha[c] = 0.0;
+                    } else {
+                        sAlpha[c] = a;
+                    }
+                } else {
+                    sAlpha[c] = 0.0;
+                }
+            }
+            if (anyBad) sAllDone = 1;
+        }
+        __syncthreads();
+        if (sAllDone) break;
 
-        // Update x, r, z and accumulate rzNew & rNorm2
-        double alpha = sAlpha;
-        double lRzNew = 0.0, lR2 = 0.0;
+        // Update x, r, z and accumulate per-channel rzNew & rNorm2
+        double alpha[6];
+        for (int c = 0; c < C; ++c) alpha[c] = sAlpha[c];
+        double lRzNew[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        double lR2[6]    = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         for (int i = tid; i < nNodes; i += bdim) {
             double id = invDiag[i];
             int base = i * C;
             for (int c = 0; c < C; ++c) {
-                xBuf[base + c] += alpha * pBuf[base + c];
-                double rv = rBuf[base + c] - alpha * apBuf[base + c];
-                rBuf[base + c] = rv;
-                double zv = id * rv;
+                if (!activeChan[c]) {
+                    const double rv = rBuf[base + c];
+                    const double zv = id * rv;
+                    lRzNew[c] += rv * zv;
+                    lR2[c]    += rv * rv;
+                    continue;
+                }
+                const double a = alpha[c];
+                if (a != 0.0) {
+                    xBuf[base + c] += a * pBuf[base + c];
+                    rBuf[base + c] -= a * apBuf[base + c];
+                }
+                const double rv = rBuf[base + c];
+                const double zv = id * rv;
                 zBuf[base + c] = zv;
-                lRzNew += rv * zv;
-                lR2 += rv * rv;
+                lRzNew[c] += rv * zv;
+                lR2[c]    += rv * rv;
             }
         }
-        sRedA[tid] = lRzNew;
-        sRedB[tid] = lR2;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) { sRedA[tid] += sRedA[tid + s]; sRedB[tid] += sRedB[tid + s]; }
-            __syncthreads();
+        for (int c = 0; c < C; ++c) {
+            double wrz = warpSumDouble(lRzNew[c]);
+            double wr2 = warpSumDouble(lR2[c]);
+            if (lane == 0) {
+                sWarpA[warp][c] = wrz;
+                sWarpB[warp][c] = wr2;
+            }
         }
+        __syncthreads();
         if (tid == 0) {
-            double rzNew = sRedA[0];
-            double r2    = sRedB[0];
-            if (!isfinite(rzNew) || !isfinite(r2)) {
-                atomicOr(dStatus, 1);
-                sDone = 1;
-            } else {
-                bool conv = (it + 1 >= minIter) && (r2 <= sTol2) && (rzNew <= rtol2 * sRzInit);
-                if (conv || !(rzNew > 1e-30) || !(sRzOld > 1e-30)) {
-                    sDone = 1;
-                } else {
-                    double beta = rzNew / sRzOld;
-                    if (!isfinite(beta)) {
-                        atomicOr(dStatus, 1);
-                        sDone = 1;
-                    } else {
-                        sBeta = beta;
-                        sRzOld = rzNew;
+            const bool canFreeze = (it + 1 >= minIter);
+            double rzNewSum = 0.0;
+            double r2Sum    = 0.0;
+            bool anyActive        = false;
+            bool anyActivePosCurv = false;
+            bool anyBad           = false;
+            for (int c = 0; c < C; ++c) {
+                double rzNew = 0.0, r2 = 0.0;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    rzNew += sWarpA[w][c];
+                    r2    += sWarpB[w][c];
+                }
+                if (!isfinite(rzNew) || !isfinite(r2)) {
+                    atomicOr(dStatus, 1);
+                    anyBad   = true;
+                    sBeta[c] = 0.0;
+                    continue;
+                }
+                rzNewSum += rzNew;
+                r2Sum    += r2;
+                if (sChanDone[c] != 0) {
+                    sBeta[c] = 0.0;
+                    continue;
+                }
+                if ((rzNew <= 1e-30 && r2 <= sTol2[c]) ||
+                    (canFreeze && r2 <= sTol2[c] && rzNew <= sRzTol[c]) ||
+                    !(rzNew > 1e-30)) {
+                    sChanDone[c] = 1;
+                    sBeta[c]     = 0.0;
+                    sRzOld[c]    = rzNew;
+                    continue;
+                }
+                anyActive = true;
+                const double pAp = sPAp[c];
+                if (pAp > 1e-30) anyActivePosCurv = true;
+                double beta = 0.0;
+                const double rzOld = sRzOld[c];
+                if (pAp > 1e-30 && rzOld > 1e-30 && rzNew > 1e-30 && (rzNew <= 1e12 * rzOld)) {
+                    const double b = rzNew / rzOld;
+                    if (isfinite(b)) {
+                        beta = b;
                     }
                 }
+                sBeta[c]  = beta;
+                sRzOld[c] = rzNew;
+            }
+            if (anyBad || !anyActive) {
+                sAllDone = 1;
+            } else if (canFreeze && r2Sum <= sTotalTol2 && rzNewSum <= sTotalRzTol) {
+                sAllDone = 1;
+            } else if (!anyActivePosCurv) {
+                if (++sStalledIters >= 2) sAllDone = 1;
+            } else {
+                sStalledIters = 0;
             }
         }
         __syncthreads();
-        if (sDone) break;
+        if (sAllDone) break;
 
-        double beta = sBeta;
-        for (int idx = tid; idx < nTotal; idx += bdim) {
-            pBuf[idx] = zBuf[idx] + beta * pBuf[idx];
+        double beta[6];
+        for (int c = 0; c < C; ++c) {
+            activeChan[c] = (sChanDone[c] == 0) ? 1 : 0;
+            beta[c] = sBeta[c];
+        }
+        for (int i = tid; i < nNodes; i += bdim) {
+            int base = i * C;
+            for (int c = 0; c < C; ++c) {
+                if (!activeChan[c]) continue;
+                const double b = beta[c];
+                pBuf[base + c] = (b != 0.0) ? (zBuf[base + c] + b * pBuf[base + c]) : zBuf[base + c];
+            }
         }
         __syncthreads();
     }
@@ -2261,19 +2383,24 @@ bool bakeHairAtlasV2GPU(
     kBakeHairAtlasV2<<<grid, blk, 0, stream.handle>>>(p, dBase.ptr, dShade.ptr, dNorm.ptr, dOrm.ptr, dOutl.ptr);
     if (!cudaLaunchOk(&err)) return fail(err);
 
-    outBaseRgba.resize(nBytes);
-    outShadeRgba.resize(nBytes);
-    outNormalRgba.resize(nBytes);
-    outOrmRgba.resize(nBytes);
-    outOutlineRgba.resize(nBytes);
-    if (!dBase.downloadAsync(outBaseRgba.data(), nBytes, stream.handle, &err) ||
-        !dShade.downloadAsync(outShadeRgba.data(), nBytes, stream.handle, &err) ||
-        !dNorm.downloadAsync(outNormalRgba.data(), nBytes, stream.handle, &err) ||
-        !dOrm.downloadAsync(outOrmRgba.data(), nBytes, stream.handle, &err) ||
-        !dOutl.downloadAsync(outOutlineRgba.data(), nBytes, stream.handle, &err) ||
+    std::vector<uint8_t> tmpBase(nBytes);
+    std::vector<uint8_t> tmpShade(nBytes);
+    std::vector<uint8_t> tmpNorm(nBytes);
+    std::vector<uint8_t> tmpOrm(nBytes);
+    std::vector<uint8_t> tmpOutl(nBytes);
+    if (!dBase.downloadAsync(tmpBase.data(), nBytes, stream.handle, &err) ||
+        !dShade.downloadAsync(tmpShade.data(), nBytes, stream.handle, &err) ||
+        !dNorm.downloadAsync(tmpNorm.data(), nBytes, stream.handle, &err) ||
+        !dOrm.downloadAsync(tmpOrm.data(), nBytes, stream.handle, &err) ||
+        !dOutl.downloadAsync(tmpOutl.data(), nBytes, stream.handle, &err) ||
         !stream.sync(&err)) {
         return fail(err);
     }
+    outBaseRgba    = std::move(tmpBase);
+    outShadeRgba   = std::move(tmpShade);
+    outNormalRgba  = std::move(tmpNorm);
+    outOrmRgba     = std::move(tmpOrm);
+    outOutlineRgba = std::move(tmpOutl);
 
     // P2-3: Immediately evict oversized (>64 MiB total across 5 RGBA maps, e.g. 2K=80 MiB / 4K=320 MiB)
     // cached atlas VRAM after download completes so GPU memory is returned immediately.

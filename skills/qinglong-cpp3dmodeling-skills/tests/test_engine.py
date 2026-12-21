@@ -25,7 +25,10 @@ def workspace(parent):
     shutil.copytree(ROOT / "assets/engine", src)
     shutil.copyfile(ROOT / "tests/engine_smoke.cpp", src / "main.cpp")
     skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
-    setup, = re.findall(r"^ *```cpp\n(.*?)^ *```", skill, re.M | re.S)
+    cpp_blocks = re.findall(r"^ *```cpp\n(.*?)^ *```", skill, re.M | re.S)
+    setup = next((b for b in cpp_blocks if "loadFromAnatomyJson" in b and "snapEyesFromHeadPack" in b), None)
+    if setup is None:
+        raise AssertionError("Stage 4 skeleton setup ```cpp``` block not found in SKILL.md")
     (src / "stage4.inc").write_text(setup, encoding="utf-8")
     (work / "build").mkdir()
     (work / "config").mkdir()
@@ -276,7 +279,9 @@ class BuildTests(unittest.TestCase):
     def test_reference_build_and_run(self):
         # Exercise the skill's own build block in a disposable avatar workspace.
         guide = (ROOT / "references/engine-and-cli.md").read_text(encoding="utf-8")
-        recipe, = re.findall(r"^```powershell\n(.*?)^```", guide, re.M | re.S)
+        ps_blocks = re.findall(r"^```powershell\n(.*?)^```", guide, re.M | re.S)
+        recipe = next((b for b in ps_blocks if "clearance.cu" in b and "avatar_cuda.exe" in b), None)
+        self.assertIsNotNone(recipe, "Reference Windows MSVC+CUDA ```powershell``` build block not found in engine-and-cli.md")
         with tempfile.TemporaryDirectory() as tmp:
             work = workspace(tmp)
             (work / "src/bake.cu").write_text(
