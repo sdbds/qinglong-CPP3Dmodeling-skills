@@ -67,6 +67,10 @@ Closes the fine-detail blind spot of `512px/sigma=2.0` band averages and embedde
 - Stage 6 (`expressions`): `missingExpressions.length == 0`, non-zero pixel deltas on every tested expression & `lookUp/Down/Left/Right` gaze, and passing `happy+blink` (`overrideBlink`), `happy+lookLeft` (`overrideLookAt`) & `surprised+aa` (`overrideMouth`) override checks.
 - Stage 7 (`motion`): non-empty VRMA clip/tracks with incremental SpringBone motion.
 
+### Stage 3 advisory: surface orientation
+
+After the assembled GLB's `clay,ortho,strip` run, [compare camera-space normals](reference-normals.md#stage-3-clay-comparison) in all eight views. Review the heatmaps alongside silhouette errors and report missing evidence. This diagnostic is outside the five gate layers. Do not turn a high angle, weak overlap or unavailable comparison into a failure, approval, waiver or automatic repair loop.
+
 ---
 
 ## 2. Universal Archetype & Boundary Knobs

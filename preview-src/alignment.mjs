@@ -54,6 +54,7 @@ function subject({width:w,height:h,data},view,legacy) {
 // and render-only (red) pixels. Read each plate's own axis; never optimize
 // the reference against the model, which would hide real discrepancies.
 function plateAxis(subject,plate,render) {
+  if(!plate || plate.height<2 || plate.width<2) return;
   const {data,width:w,height:h}=plate;
   const offsets=[];
   for(let y=0;y<h;y++){
@@ -75,6 +76,7 @@ function plateAxis(subject,plate,render) {
 }
 
 export function alignPair(reference,render,view='',plate=null,legacy=false) {
+  if(!reference || !render) return null;
   const pair=[subject(reference,view,legacy),subject(render,view,legacy)];
   if(pair.some(p=>!p)) return null;
   if(plate) pair.forEach((p,i)=>plateAxis(p,plate,i===1));
@@ -90,6 +92,7 @@ export function alignPair(reference,render,view='',plate=null,legacy=false) {
 }
 
 function pixels(img) {
+  if(!img?.naturalWidth || !img?.naturalHeight) return null;
   const surface=document.createElement('canvas');
   const k=Math.min(1,2048/Math.max(img.naturalWidth,img.naturalHeight));
   surface.width=Math.max(1,Math.round(img.naturalWidth*k));

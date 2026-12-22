@@ -456,11 +456,15 @@ def compute_closed_shell_metrics(wpos, qt):
     comp_nm_edges = np.bincount(edge_comp[g_cnt > 2], minlength=K)
 
     # Per-component centroid-shifted signed volume with overflow-safe scaling for extreme coordinates
-    cent = wpos.mean(axis=0)
-    w_shifted = wpos - cent
+    raw_max = float(np.max(np.abs(wpos))) if len(wpos) > 0 else 0.0
+    pre_scale = raw_max if (math.isfinite(raw_max) and raw_max > 1e100) else 1.0
+    w_pre = (wpos / pre_scale) if pre_scale != 1.0 else wpos
+    cent = w_pre.mean(axis=0)
+    w_shifted = w_pre - cent
     coord_max = float(np.max(np.abs(w_shifted))) if len(w_shifted) > 0 else 0.0
-    v_scale = coord_max if (math.isfinite(coord_max) and coord_max > 1e80) else 1.0
-    w_safe = w_shifted / v_scale
+    post_scale = coord_max if (math.isfinite(coord_max) and coord_max > 1e80) else 1.0
+    v_scale = pre_scale * post_scale
+    w_safe = (w_shifted / post_scale) if post_scale != 1.0 else w_shifted
 
     tri_p0 = w_safe[c0]
     comp_cent = np.zeros((K, 3), dtype=np.float64)
@@ -473,7 +477,7 @@ def compute_closed_shell_metrics(wpos, qt):
     closed_mask = (comp_bnd_edges == 0) & (comp_nm_edges == 0) & (comp_tris >= 4)
     if np.any(closed_mask):
         closed_vols = comp_signed_vol[closed_mask]
-        inverted_closed_components = int(np.sum(closed_vols <= 0.0))
+        inverted_closed_components = int(np.sum((~np.isfinite(closed_vols)) | (closed_vols <= 0.0)))
         min_cv_raw = float(np.min(closed_vols)) * (v_scale ** 3) if v_scale == 1.0 else float(np.min(closed_vols))
         min_closed_comp_vol_m3 = min_cv_raw if math.isfinite(min_cv_raw) else None
     else:

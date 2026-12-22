@@ -47,15 +47,24 @@
 #include "eye_common.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace avatar::eye_template {
 
@@ -91,7 +100,12 @@ inline double smooth(double a, double b, double x) {
     double t = sat((x - a) / (b - a));
     return t * t * (3.0 - 2.0 * t);
 }
-inline double gauss(double x, double w) { return bell(x / w); }
+inline double gauss(double x, double w) {
+    if (!std::isfinite(w)) return 0.0;
+    const double aw = std::abs(w);
+    if (aw <= 1e-12) return 0.0;
+    return bell(x / (std::max)(aw, 1e-12));
+}
 inline double effectiveIrisUvRadius(double irisUvRadius, double irisAspectY) {
     return (std::max)(0.05, (std::min)(irisUvRadius, 0.460 / (std::max)(1.0, (std::max)(0.75, irisAspectY))));
 }
@@ -652,8 +666,8 @@ inline SurfaceProjectFn makeOrbitalSurfaceProjector(
             int cy = std::clamp(int((py - accel->gMinY) * accel->invCellY), 0, GridAccel::kGridN - 1);
             int stepX = (dir.x > 1e-12) ? 1 : (dir.x < -1e-12 ? -1 : 0);
             int stepY = (dir.y > 1e-12) ? 1 : (dir.y < -1e-12 ? -1 : 0);
-            double cellW = (accel->gMaxX - accel->gMinX) / double(GridAccel::kGridN);
-            double cellH = (accel->gMaxY - accel->gMinY) / double(GridAccel::kGridN);
+            double cellW = (std::max)(1e-3, accel->gMaxX - accel->gMinX) / double(GridAccel::kGridN);
+            double cellH = (std::max)(1e-3, accel->gMaxY - accel->gMinY) / double(GridAccel::kGridN);
             double nextX = accel->gMinX + double(cx + (stepX > 0 ? 1 : 0)) * cellW;
             double nextY = accel->gMinY + double(cy + (stepY > 0 ? 1 : 0)) * cellH;
             double tMaxX = (stepX != 0) ? (std::max)(t0, (nextX - orig.x) / dir.x) : 1e30;
@@ -1096,7 +1110,7 @@ inline double effectiveLensCapHalfAngleDeg(const EyeParams& p) {
 inline Mesh buildSingleEyeball(const EyeParams& p, const EyeFrame& f, const string& name) {
     Mesh m{name};
     Grid bg;
-    const double R = p.eyeballRadius;
+    const double R = (std::isfinite(p.eyeballRadius) && p.eyeballRadius > 1e-3) ? p.eyeballRadius : 12.0;
     const double aLimbDeg = std::clamp(p.irisAngleDeg, 8.0, 56.0);
     const double aLimb = rad(aLimbDeg);
     const double rLimb = R * std::sin(aLimb);
@@ -1146,10 +1160,14 @@ inline Mesh buildSingleEyeball(const EyeParams& p, const EyeFrame& f, const stri
         double rx = rBase;
         double ry = rBase * yScale;
         if (deg <= 89.5) {
-            double ringMaxRy = maxFrontRy - 0.004 * R * double((std::max)(0, nFront - 1 - int(ri)));
+            double ringMaxRy = (std::max)(0.0, maxFrontRy - 0.004 * R * double((std::max)(0, nFront - 1 - int(ri))));
             if (ri > 0) {
                 double minLo = prevRy + (std::min)(0.012 * R, 0.5 * (std::max)(0.0, ringMaxRy - prevRy));
-                ry = std::clamp(ry, minLo, ringMaxRy);
+                if (minLo > ringMaxRy) {
+                    ry = ringMaxRy;
+                } else {
+                    ry = std::clamp(ry, minLo, ringMaxRy);
+                }
             } else {
                 ry = (std::min)(ry, ringMaxRy);
             }
@@ -1234,7 +1252,7 @@ inline Mesh buildSingleEyeball(const EyeParams& p, V eye, double sign, const str
 inline Mesh buildCorneaDome(const EyeParams& p, const EyeFrame& f, const string& name) {
     Mesh m{name};
     Grid cgGrid;
-    const double R = p.eyeballRadius;
+    const double R = (std::isfinite(p.eyeballRadius) && p.eyeballRadius > 1e-3) ? p.eyeballRadius : 12.0;
     const double aLimbDeg = std::clamp(p.irisAngleDeg, 8.0, 56.0);
     const double aLimb = rad(aLimbDeg);
     const double rLimb = R * std::sin(aLimb);
@@ -1320,7 +1338,7 @@ inline Mesh buildCorneaDome(const EyeParams& p, V eye, double sign, const string
 // (maxCorneaRadiusMm + eyeShadowClearMm) so rotating Cornea_L/R NEVER clips through Eye_Shadow
 // during +/-30 deg yaw / +/-20 deg pitch gaze sweeps, while remaining inside Face upper eyelid (+0.95 mm)!
 inline void appendEyeShadowCrescent(Mesh& out, const EyeParams& p, const EyeFrame& f) {
-    const double R = p.eyeballRadius;
+    const double R = (std::isfinite(p.eyeballRadius) && p.eyeballRadius > 1e-3) ? p.eyeballRadius : 12.0;
     const double maxEyeR = R + (p.buildCorneaShell ? (p.corneaLimbusGapMm + p.corneaApexBulgeMm) : 0.0);
     const double rTarget = maxEyeR + (std::max)(0.06, p.eyeShadowClearMm);
 
@@ -3201,7 +3219,8 @@ inline IrisMapSet bakeIrisMaps(const IrisBakeParams& bp = {}, int size = 512, in
         return static_cast<std::uint8_t>(std::clamp(int(cv * 255.0 + 0.5), 0, 255));
     };
 
-    for (int y = 0; y < H; ++y) {
+    auto bakeRowRange = [&](int yBeg, int yEnd) {
+    for (int y = yBeg; y < yEnd; ++y) {
         double v = (y + 0.5) * invW; // 0 = top, 1 = bottom
         double dy = v - 0.5;         // +dy = lower iris, -dy = upper iris
         double ny = dy * invRLimbAy;
@@ -3385,6 +3404,108 @@ inline IrisMapSet bakeIrisMaps(const IrisBakeParams& bp = {}, int size = 512, in
                 out.emissiveMap.rgba[idx + 2] = 0;
             }
             out.emissiveMap.rgba[idx + 3] = 255;
+        }
+    }
+    };
+
+    auto detectEyeBakeWorkers = []() -> unsigned {
+        auto parseEnv = [](const char* raw, unsigned& outThreads) -> bool {
+            if (raw == nullptr || *raw == '\0') return false;
+            char* endp = nullptr;
+            const long parsed = std::strtol(raw, &endp, 10);
+            if (endp == raw) return false;
+            while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+            if (*endp != '\0' || parsed < 0L) return false;
+            outThreads = (parsed == 0L) ? 1u : ((parsed >= 16L) ? 16u : static_cast<unsigned>(parsed));
+            return true;
+        };
+#if defined(_MSC_VER)
+        {
+            char* raw = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&raw, &len, "AVATAR_THREADS") == 0 && raw != nullptr) {
+                std::string val(raw);
+                std::free(raw);
+                unsigned envThreads = 1u;
+                if (parseEnv(val.c_str(), envThreads)) return envThreads;
+            } else if (raw != nullptr) {
+                std::free(raw);
+            }
+        }
+#else
+        if (const char* raw = std::getenv("AVATAR_THREADS"); raw != nullptr) {
+            unsigned envThreads = 1u;
+            if (parseEnv(raw, envThreads)) return envThreads;
+        }
+#endif
+        unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0u) hw = 4u;
+#if defined(__linux__)
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            const int affCount = CPU_COUNT(&cpuset);
+            if (affCount > 0) hw = (std::min)(hw, static_cast<unsigned>(affCount));
+        }
+#endif
+        return (std::min)(16u, (std::max)(1u, hw));
+    };
+
+    const unsigned nThreads = (H >= 64 && int64_t(W) * int64_t(H) >= 16384LL) ? detectEyeBakeWorkers() : 1u;
+    if (nThreads <= 1u) {
+        bakeRowRange(0, H);
+    } else {
+        struct ThreadJoinGuard {
+            vector<std::thread>& workers;
+            explicit ThreadJoinGuard(vector<std::thread>& w) noexcept : workers(w) {}
+            ~ThreadJoinGuard() noexcept {
+                for (auto& th : workers) {
+                    if (th.joinable()) {
+                        try { th.join(); } catch (...) {}
+                    }
+                }
+            }
+            ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+            ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+        };
+        const int targetChunks = static_cast<int>(nThreads * 4u);
+        const int grain = (std::min)(H, (std::max)(4, H / (std::max)(1, targetChunks)));
+        const unsigned maxUseful = static_cast<unsigned>(1 + (H - 1) / grain);
+        const unsigned activeThreads = (std::min)(nThreads, maxUseful);
+        if (activeThreads <= 1u) {
+            bakeRowRange(0, H);
+        } else {
+            std::atomic<int> nextY{0};
+            std::atomic<bool> errClaimed{false};
+            std::exception_ptr workerErr;
+            auto runWorker = [&]() noexcept {
+                try {
+                    while (!errClaimed.load(std::memory_order_relaxed)) {
+                        const int beg = nextY.fetch_add(grain, std::memory_order_relaxed);
+                        if (beg >= H) break;
+                        const int end = (std::min)(H, beg + grain);
+                        bakeRowRange(beg, end);
+                    }
+                } catch (...) {
+                    if (!errClaimed.exchange(true, std::memory_order_acq_rel)) {
+                        workerErr = std::current_exception();
+                    }
+                }
+            };
+            {
+                vector<std::thread> workers;
+                workers.reserve(activeThreads - 1u);
+                ThreadJoinGuard joinGuard(workers);
+                for (unsigned t = 0; t + 1u < activeThreads; ++t) {
+                    try {
+                        workers.emplace_back(runWorker);
+                    } catch (const std::system_error&) {
+                        break;
+                    }
+                }
+                runWorker();
+            }
+            if (workerErr) std::rethrow_exception(workerErr);
         }
     }
 

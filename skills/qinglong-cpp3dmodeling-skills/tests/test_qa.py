@@ -1,6 +1,7 @@
 """Run from the skill root: python -B -m unittest discover -s tests -v"""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,174 @@ class ReportPathTests(CliTest):
             self.assertIn(model.name, message)
             self.assertNotIn(str(self.root), message)
             self.assertNotIn(self.root.as_posix(), message)
+
+
+class ReferenceNormalsTests(CliTest):
+    def setUp(self):
+        super().setUp()
+        self.out = self.root / "build/qa/stage2_5"
+        self.maps = self.root / "input/camera_normals"
+        self.maps.mkdir(parents=True)
+        (self.root / "views").mkdir()
+        self.source = self.root / "input/concept.png"
+        self.files = {"source": self.source}
+        for part in ("head", "body"):
+            for side in ("front", "left", "right", "back"):
+                name = f"{part}_{side}"
+                self.files[name] = self.root / f"views/{name}.png"
+        for name, path in self.files.items():
+            image = Image.new("RGBA", (96, 64) if name == "source" else (64, 64))
+            ImageDraw.Draw(image).rectangle((12, 8, 51, 55), fill="red")
+            image.save(path)
+            normals = Image.new("RGB", image.size, (51, 128, 230))
+            ImageDraw.Draw(normals).rectangle((32, 0, 62, 60), fill=(204, 128, 230))
+            normals.save(self.maps / f"{name}.png")
+
+    def tool(self, *args, expect=0):
+        result = self.cli("prepare_reference_normals.py", "--source", self.source, *args)
+        self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
+        return json.loads((self.out / "normal_report.json").read_text(encoding="utf-8"))
+
+    def test_original_and_all_approved_views_stay_registered(self):
+        before = {name: path.read_bytes() for name, path in self.files.items()}
+        report = self.tool("--normals-dir", self.maps)
+        self.assertEqual(report["status"], "REVIEW")
+        self.assertNotIn(str(self.root), json.dumps(report))
+        self.assertTrue((self.out / "normal_review.png").is_file())
+        for name, path in self.files.items():
+            self.assertEqual(before[name], path.read_bytes())
+            with Image.open(path) as source, Image.open(self.out / f"normals/{name}.png") as normal:
+                self.assertEqual(normal.size, source.size)
+                self.assertEqual(normal.getpixel((0, 0)), (0, 0, 0))
+                self.assertLess(normal.getpixel((20, 30))[0], 128)
+                self.assertGreater(normal.getpixel((40, 30))[0], 128)
+                xyz = np.asarray(normal, dtype=np.float32)[20:40, 15:45] / 127.5 - 1
+                np.testing.assert_allclose(np.linalg.norm(xyz, axis=2), 1, atol=.007)
+        self.tool("--check")
+        (self.out / "normals/head_left.png").write_bytes(b"stale")
+        self.tool("--check", expect=2)
+        self.tool("--normals-dir", self.maps)
+        self.files["body_right"].write_bytes(b"changed")
+        self.tool("--check", expect=2)
+
+    def test_bad_maps_and_incomplete_turnarounds_are_not_priors(self):
+        self.tool("--normals-dir", self.maps)
+        for bad in (Image.new("L", (64, 64)), Image.new("RGB", (32, 64)),
+                    Image.new("RGB", (64, 64), "red"),
+                    Image.new("RGB", (64, 64), (128, 128, 255))):
+            bad.save(self.maps / "body_back.png")
+            report = self.tool("--normals-dir", self.maps, expect=2)
+            self.assertEqual(report["status"], "ERROR")
+        self.tool("--check", expect=2)
+        self.tool("--model", self.source, expect=2)
+        self.files["head_right"].unlink()
+        self.tool("--normals-dir", self.maps, expect=2)
+
+    def test_source_crop_does_not_change_view_alignment(self):
+        crop = ("--crop", "4", "1", "84", "63")
+        path = self.maps / "source.png"
+        with Image.open(path) as image:
+            tile = image.crop((4, 1, 84, 63))
+        tile.save(path)
+        self.tool("--normals-dir", self.maps, *crop)
+        self.tool("--check", *crop)
+        self.tool("--check", expect=2)
+        with Image.open(self.out / "normals/source.png") as source:
+            self.assertEqual(source.size, (80, 62))
+        with Image.open(self.out / "normals/head_front.png") as front:
+            self.assertEqual(front.size, (64, 64))
+
+    def test_model_input_and_output_axes(self):
+        from prepare_reference_normals import predict
+
+        class Session:
+            def run(inner, outputs, inputs):
+                batch = inputs["input"]
+                self.assertEqual(batch.shape, (1, 3, 512, 512))
+                np.testing.assert_allclose(batch[0, :, 256, 256], [0, 0, 1])
+                raw = np.zeros_like(batch)
+                raw[:, 2] = 1
+                raw[:, 1, :256] = .5
+                raw[:, 1, 256:] = -.5
+                raw[:, 0, :128] = 1
+                return [raw]
+
+        xyz = predict(Image.new("RGB", (128, 64), "red"), Session())
+        self.assertEqual(xyz.shape, (64, 128, 3))
+        self.assertGreater(xyz[10, 64, 1], 0)
+        self.assertLess(xyz[55, 64, 1], 0)
+        np.testing.assert_allclose(xyz[:, :, 0], 0)
+
+    def test_advisory_clay_comparison_and_stale_evidence(self):
+        reference = self.tool("--normals-dir", self.maps)
+        stage = self.root / "build/qa/stage3"
+        (stage / "normals").mkdir(parents=True)
+        model = self.root / "build/stage3_assembled.glb"
+        model.write_bytes(b"clay model fingerprint")
+        hashes = {}
+        for name in self.files.keys() - {"source"}:
+            data = (self.out / f"normals/{name}.png").read_bytes()
+            if name == "body_back":
+                with Image.open(self.out / f"normals/{name}.png") as image:
+                    values = np.array(image)
+                fg = values.any(axis=2)
+                values[fg] = 255 - values[fg]
+                Image.fromarray(values).save(stage / f"normals/{name}.png")
+                data = (stage / f"normals/{name}.png").read_bytes()
+            else:
+                (stage / f"normals/{name}.png").write_bytes(data)
+            hashes[name] = hashlib.sha256(data).hexdigest()
+        manifest = {"modelSha256": hashlib.sha256(model.read_bytes()).hexdigest(), "views": hashes}
+        verify = stage / "verify_report.json"
+        verify.write_text(json.dumps({"ok": True, "clayNormals": manifest}), encoding="utf-8")
+
+        def compare():
+            result = self.cli("check_normals.py", "--source", self.source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads((stage / "normal_comparison/normal_comparison.json").read_text(encoding="utf-8"))
+
+        report = compare()
+        self.assertEqual(report["status"], "REVIEW")
+        self.assertEqual(len(report["views"]), 8)
+        self.assertAlmostEqual(report["views"]["head_left"]["mean_deg"], 0)
+        self.assertAlmostEqual(report["views"]["body_back"]["p95_deg"], 180)
+        with Image.open(stage / "normal_comparison/angles/body_back.png") as angles:
+            self.assertEqual(angles.getpixel((30, 25)), 18000)
+            self.assertEqual(angles.getpixel((0, 0)), 65535)
+        (stage / "normals/head_right.png").write_bytes(b"stale")
+        self.assertEqual(compare()["views"]["head_right"]["status"], "UNAVAILABLE")
+        model.write_bytes(b"updated")
+        self.assertEqual(compare()["status"], "UNAVAILABLE")
+        model.write_bytes(b"clay model fingerprint")
+        self.files["body_front"].write_bytes(b"modified reference")
+        self.assertEqual(compare()["status"], "UNAVAILABLE")
+        self.assertEqual(json.loads((self.out / "normal_report.json").read_text()), reference)
+        self.assertEqual(json.loads(verify.read_text()), {"ok": True, "clayNormals": manifest})
+
+
+class NormalAlignmentTests(unittest.TestCase):
+    def test_known_angles_masked_holes_and_translation(self):
+        from check_normals import compare_pair
+        ref = np.zeros((40, 48, 3), dtype=np.float32)
+        clay = np.zeros((60, 80, 3), dtype=np.float32)
+        ref[5:35, 10:38] = (0, 0, 1)
+        clay[15:45, 26:54] = (0, .5, np.sqrt(.75))
+        ref[15:20, 21:27] = 0
+        result, _, angles = compare_pair(ref, clay, "head_front")
+        self.assertAlmostEqual(result["mean_deg"], 30, places=3)
+        self.assertTrue(np.isnan(angles[26, 39]))
+        self.assertTrue(np.isnan(angles[15, 30]))
+        self.assertGreater(result["clay_only_px"], 0)
+        self.assertLess(result["coverage"], 1)
+
+    def test_projected_chin_is_not_refitted_to_minimize_normal_error(self):
+        from check_normals import compare_pair
+        ref = np.zeros((100, 100, 3), dtype=np.float32)
+        ref[10:90, 10:90] = (0, 0, 1)
+        result, _, angles = compare_pair(ref, ref, "head_front", (.5, .7, .2, .6, .7, 400), 200)
+        self.assertEqual(result["registration"], "chin")
+        self.assertTrue(np.isnan(angles[50, 15]))
+        self.assertTrue(np.isfinite(angles[50, 40]))
 
 
 class TexturePathTests(CliTest):

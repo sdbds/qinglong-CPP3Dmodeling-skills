@@ -65,11 +65,14 @@ function readAttrComp(attr, i, comp) {
 }
 
 function writeAttr4(attr, i, x, y, z, w) {
+  if (attr.normalized === true || !(attr.array instanceof Float32Array)) {
+    return false;
+  }
   if (typeof attr.setXYZW === 'function') {
     attr.setXYZW(i, x, y, z, w);
     return true;
   }
-  if (!attr.isInterleavedBufferAttribute && attr.array && attr.itemSize === 4) {
+  if (!attr.isInterleavedBufferAttribute && attr.itemSize === 4) {
     const o = i * 4;
     attr.array[o] = x;
     attr.array[o + 1] = y;
@@ -281,7 +284,7 @@ export function sanitizeAndValidateTangentAttr(geometry, nrmAttr, options = {}) 
     const tz = readAttrComp(tanAttr, i, 2);
     const tw = readAttrComp(tanAttr, i, 3);
     const lenSq = tx * tx + ty * ty + tz * tz;
-    const isOk =
+    let isOk =
       Number.isFinite(tx) &&
       Number.isFinite(ty) &&
       Number.isFinite(tz) &&
@@ -289,6 +292,19 @@ export function sanitizeAndValidateTangentAttr(geometry, nrmAttr, options = {}) 
       Number.isFinite(lenSq) &&
       lenSq >= 1e-8 &&
       Math.abs(tw) >= 1e-4;
+
+    if (isOk && nrmAttr && nrmReadable && i < nrmAttr.count) {
+      const nx = readAttrComp(nrmAttr, i, 0);
+      const ny = readAttrComp(nrmAttr, i, 1);
+      const nz = readAttrComp(nrmAttr, i, 2);
+      const nLenSq = nx * nx + ny * ny + nz * nz;
+      if (Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nz) && nLenSq >= 1e-12) {
+        const dotTN = Math.abs(tx * nx + ty * ny + tz * nz) / Math.sqrt(lenSq * nLenSq);
+        if (dotTN > 0.999) {
+          isOk = false;
+        }
+      }
+    }
 
     if (isOk) {
       if (fallbackArr) {

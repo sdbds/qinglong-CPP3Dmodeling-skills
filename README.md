@@ -108,8 +108,10 @@ Actual project images, through Stage 4. The material pass is in progress. Later 
 | --- | --- |
 | 1 · Brief | Identify defining features, asymmetry, colors and body proportions from the concept. |
 | 2 · Views | Review four head and four full-body views. Approve their alignment before modeling. |
+| 2.5 · Reference normals | Estimate [camera-space normals](skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md) directly from the concept and eight approved images. Check face, hair and garment curvature before modeling. |
+| 3 · Blockout | [Fit editable geometry](skills/qinglong-cpp3dmodeling-skills/references/normal-draft.md) to the eight normal maps before manual edits. The [board experiment](docs/NORMAL-DRAFT.md) is a sculpting reference, not approved topology. |
 | 3A · Face first | The agent traces the reference, then tests the actual hairless head with the chin and centerline locked. It checks each eye, lid, lash tip, cheek and jaw. Only a current **PASS** unlocks hair. |
-| 3B · Shape | Build layered hair, body and clothing. Inspect clay renders, wireframes, silhouettes and clearances. |
+| 3B · Shape | Build layered hair, body and clothing. Inspect clay renders, wireframes, silhouettes and clearances. Per-pixel normal differences are advisory, not a gate. |
 | 4 · Materials | Assemble the model, check UVs and garment details, and produce MToon and PBR variants. |
 | 5–6 · Rig and expressions | Test the humanoid rig, skinning and spring bones, then facial expressions and gaze. |
 | 7 · Delivery | Validate motion and metadata. Release verified VRM 1.0, GLB and PNG textures. |

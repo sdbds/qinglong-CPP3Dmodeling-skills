@@ -195,8 +195,8 @@ function isGenericOutlineName(rawName) {
 function classifyHairSegmentDetailed(rawName) {
   const low = normTokens(rawName);
   if (!low) return { seg: null, isHair: false };
-  if (HAIR_HARDWARE_EXCLUDE_RE.test(low) || HAIR_FACE_PART_EXCLUDE_RE.test(low)) return { seg: null, isHair: false };
   if (isHairBaseVolName(rawName)) return { seg: 'base', isHair: true };
+  if (HAIR_HARDWARE_EXCLUDE_RE.test(low) || HAIR_FACE_PART_EXCLUDE_RE.test(low)) return { seg: null, isHair: false };
 
   const isGarmentBody = CLOTHING_TIE_PREFIX_RE.test(low);
   const isClothingTieCuff = isGarmentBody && TIE_CUFF_RE.test(low);

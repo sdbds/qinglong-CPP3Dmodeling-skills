@@ -426,7 +426,11 @@ def _cluster_lab_points(pts, max_k=3, min_sep=12.0):
         best_i = q_idx
         pool_start = max(0, int(0.95 * (len(order) - 1)))
         min_sup = max(8, int(0.015 * len(sub)))
-        for idx in reversed(order[pool_start:].tolist()):
+        tail_desc = order[pool_start:][::-1]
+        if len(tail_desc) > 32:
+            pick = np.linspace(0, len(tail_desc) - 1, 32, dtype=np.int64)
+            tail_desc = tail_desc[pick]
+        for idx in tail_desc.tolist():
             if float(dists[idx]) < min_sep:
                 break
             if int(np.sum(np.linalg.norm(sub - sub[idx][None, :], axis=1) <= 18.0)) >= min_sup:

@@ -70,7 +70,12 @@ inline double smooth(double a, double b, double x) {
     double t = sat((x - a) / (b - a));
     return t * t * (3.0 - 2.0 * t);
 }
-inline double gauss(double x, double w) { return bell(x / w); }
+inline double gauss(double x, double w) {
+    if (!std::isfinite(w)) return 0.0;
+    const double aw = std::abs(w);
+    if (aw <= 1e-12) return 0.0;
+    return bell(x / (std::max)(aw, 1e-12));
+}
 
 struct HandParams {
     // Placement & orientation (mm, Y-up, +Z forward)

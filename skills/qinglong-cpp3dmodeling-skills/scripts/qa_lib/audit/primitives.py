@@ -608,8 +608,12 @@ def extract_world_primitives(
                     e12 = np.linalg.norm(v2 - v1, axis=1)
                     e20 = np.linalg.norm(v0 - v2, axis=1)
                     area = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
-                    degen_tris += int(np.sum(area < 1e-10))
-                    zero_edges += int(np.sum((e01 < 1e-7) | (e12 < 1e-7) | (e20 < 1e-7)))
+                    degen_tris += int(np.sum((~np.isfinite(area)) | (area < 1e-10)))
+                    zero_edges += int(np.sum(
+                        (~np.isfinite(e01)) | (e01 < 1e-7)
+                        | (~np.isfinite(e12)) | (e12 < 1e-7)
+                        | (~np.isfinite(e20)) | (e20 < 1e-7)
+                    ))
                     if (m_is_body or m_is_facial_skin) and not is_out:
                         nm = _count_welded_nonmanifold(pos, idx)
                         if m_is_body:
@@ -718,10 +722,11 @@ def extract_world_primitives(
                             if is_int(src_p):
                                 wrap_s_a, wrap_t_a = _resolve_tex_wrap_modes(textures[bct_i], samplers)
                                 if wrap_s_a == 33071 or wrap_t_a == 33071:
-                                    oob_m = (
-                                        (uv_active[:, 0] < -0.01) | (uv_active[:, 0] > 1.01)
-                                        | (uv_active[:, 1] < -0.01) | (uv_active[:, 1] > 1.01)
-                                    )
+                                    oob_m = np.zeros(len(uv_active), dtype=bool)
+                                    if wrap_s_a == 33071:
+                                        oob_m |= (uv_active[:, 0] < -0.01) | (uv_active[:, 0] > 1.01)
+                                    if wrap_t_a == 33071:
+                                        oob_m |= (uv_active[:, 1] < -0.01) | (uv_active[:, 1] > 1.01)
                                     oob_frac = float(np.mean(oob_m))
                                     if oob_frac > 0.01:
                                         uv_oob_meshes.append((mname, round(oob_frac * 100.0, 1)))

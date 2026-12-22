@@ -977,10 +977,27 @@ inline void collectActiveSideFaces(const Mesh& mesh, const FaceExpressionParams&
     auto canonV = [](const V& p) -> V {
         return V{std::abs(p.x), p.y, p.z};
     };
-    auto canonVLess = [](const V& u, const V& v) -> bool {
-        if (u.x != v.x) return u.x < v.x;
-        if (u.y != v.y) return u.y < v.y;
-        return u.z < v.z;
+    auto nanSafeLess = [](double a, double b) -> bool {
+        const bool na = std::isnan(a);
+        const bool nb = std::isnan(b);
+        if (na != nb) return !na;
+        if (na) return false;
+        return a < b;
+    };
+    auto nanSafeDiff = [](double a, double b) -> bool {
+        const bool na = std::isnan(a);
+        const bool nb = std::isnan(b);
+        if (na != nb) return true;
+        if (na) return false;
+        return a != b;
+    };
+    auto canonVLess = [&](const V& u, const V& v) -> bool {
+        if (nanSafeDiff(u.x, v.x)) return nanSafeLess(u.x, v.x);
+        if (nanSafeDiff(u.y, v.y)) return nanSafeLess(u.y, v.y);
+        return nanSafeLess(u.z, v.z);
+    };
+    auto canonVDiff = [&](const V& u, const V& v) -> bool {
+        return nanSafeDiff(u.x, v.x) || nanSafeDiff(u.y, v.y) || nanSafeDiff(u.z, v.z);
     };
     if (outFaces.size() > 1) {
         struct FaceCanonKey {
@@ -1005,13 +1022,9 @@ inline void collectActiveSideFaces(const Mesh& mesh, const FaceExpressionParams&
             fKeys.push_back({ctr, c, fi});
         }
         std::sort(fKeys.begin(), fKeys.end(), [&](const FaceCanonKey& a, const FaceCanonKey& b) {
-            if (a.ctr.x != b.ctr.x) return a.ctr.x < b.ctr.x;
-            if (a.ctr.y != b.ctr.y) return a.ctr.y < b.ctr.y;
-            if (a.ctr.z != b.ctr.z) return a.ctr.z < b.ctr.z;
+            if (canonVDiff(a.ctr, b.ctr)) return canonVLess(a.ctr, b.ctr);
             for (size_t k = 0; k < 4; ++k) {
-                if (a.corners[k].x != b.corners[k].x) return a.corners[k].x < b.corners[k].x;
-                if (a.corners[k].y != b.corners[k].y) return a.corners[k].y < b.corners[k].y;
-                if (a.corners[k].z != b.corners[k].z) return a.corners[k].z < b.corners[k].z;
+                if (canonVDiff(a.corners[k], b.corners[k])) return canonVLess(a.corners[k], b.corners[k]);
             }
             return a.fi < b.fi;
         });
@@ -1046,16 +1059,10 @@ inline void collectActiveSideFaces(const Mesh& mesh, const FaceExpressionParams&
                 const V ctr = (p0 + p1) * 0.5;
                 eKeys.push_back({ctr, p0, p1, e});
             }
-            std::sort(eKeys.begin(), eKeys.end(), [](const EdgeCanonKey& a, const EdgeCanonKey& b) {
-                if (a.ctr.x != b.ctr.x) return a.ctr.x < b.ctr.x;
-                if (a.ctr.y != b.ctr.y) return a.ctr.y < b.ctr.y;
-                if (a.ctr.z != b.ctr.z) return a.ctr.z < b.ctr.z;
-                if (a.p0.x != b.p0.x) return a.p0.x < b.p0.x;
-                if (a.p0.y != b.p0.y) return a.p0.y < b.p0.y;
-                if (a.p0.z != b.p0.z) return a.p0.z < b.p0.z;
-                if (a.p1.x != b.p1.x) return a.p1.x < b.p1.x;
-                if (a.p1.y != b.p1.y) return a.p1.y < b.p1.y;
-                if (a.p1.z != b.p1.z) return a.p1.z < b.p1.z;
+            std::sort(eKeys.begin(), eKeys.end(), [&](const EdgeCanonKey& a, const EdgeCanonKey& b) {
+                if (canonVDiff(a.ctr, b.ctr)) return canonVLess(a.ctr, b.ctr);
+                if (canonVDiff(a.p0, b.p0)) return canonVLess(a.p0, b.p0);
+                if (canonVDiff(a.p1, b.p1)) return canonVLess(a.p1, b.p1);
                 return a.e < b.e;
             });
             for (size_t i = 0; i < eKeys.size(); ++i) (*outEdges)[i] = eKeys[i].e;
@@ -1640,21 +1647,32 @@ inline LashWrapCache buildLashWrapCache(const Mesh& face, const Mesh& bl,
         double          gMinX = 0.0, gMaxX = 0.0, gMinY = 0.0, gMaxY = 0.0;
         double          invX = 1.0, invY = 1.0;
 
+        static int toCell(double val, double gMin, double inv) {
+            const double scaled = (val - gMin) * inv;
+            if (!std::isfinite(scaled) || scaled <= 0.0) return 0;
+            if (scaled >= double(kN - 1)) return kN - 1;
+            return std::clamp(int(scaled), 0, kN - 1);
+        }
+
         void build() {
             if (tris.empty()) return;
             gMinX = 1e30; gMaxX = -1e30; gMinY = 1e30; gMaxY = -1e30;
             for (const SurfTri& t : tris) {
-                gMinX = (std::min)(gMinX, t.minX); gMaxX = (std::max)(gMaxX, t.maxX);
-                gMinY = (std::min)(gMinY, t.minY); gMaxY = (std::max)(gMaxY, t.maxY);
+                if (std::isfinite(t.minX)) gMinX = (std::min)(gMinX, t.minX);
+                if (std::isfinite(t.maxX)) gMaxX = (std::max)(gMaxX, t.maxX);
+                if (std::isfinite(t.minY)) gMinY = (std::min)(gMinY, t.minY);
+                if (std::isfinite(t.maxY)) gMaxY = (std::max)(gMaxY, t.maxY);
             }
+            if (gMinX > gMaxX) { gMinX = 0.0; gMaxX = 0.0; }
+            if (gMinY > gMaxY) { gMinY = 0.0; gMaxY = 0.0; }
             invX = double(kN) / (std::max)(1e-3, gMaxX - gMinX);
             invY = double(kN) / (std::max)(1e-3, gMaxY - gMinY);
             cellOff.assign(size_t(kCells + 1), 0);
             for (const SurfTri& t : tris) {
-                const int ix0 = std::clamp(int((t.minX - gMinX) * invX), 0, kN - 1);
-                const int ix1 = std::clamp(int((t.maxX - gMinX) * invX), 0, kN - 1);
-                const int iy0 = std::clamp(int((t.minY - gMinY) * invY), 0, kN - 1);
-                const int iy1 = std::clamp(int((t.maxY - gMinY) * invY), 0, kN - 1);
+                const int ix0 = toCell(t.minX, gMinX, invX);
+                const int ix1 = toCell(t.maxX, gMinX, invX);
+                const int iy0 = toCell(t.minY, gMinY, invY);
+                const int iy1 = toCell(t.maxY, gMinY, invY);
                 for (int cy = iy0; cy <= iy1; ++cy) {
                     const size_t row = size_t(cy) * size_t(kN);
                     for (int cx = ix0; cx <= ix1; ++cx) cellOff[row + size_t(cx) + 1]++;
@@ -1665,10 +1683,10 @@ inline LashWrapCache buildLashWrapCache(const Mesh& face, const Mesh& bl,
             vector<int> wr(cellOff.begin(), cellOff.begin() + kCells);
             for (int ti = 0; ti < int(tris.size()); ++ti) {
                 const SurfTri& t = tris[size_t(ti)];
-                const int ix0 = std::clamp(int((t.minX - gMinX) * invX), 0, kN - 1);
-                const int ix1 = std::clamp(int((t.maxX - gMinX) * invX), 0, kN - 1);
-                const int iy0 = std::clamp(int((t.minY - gMinY) * invY), 0, kN - 1);
-                const int iy1 = std::clamp(int((t.maxY - gMinY) * invY), 0, kN - 1);
+                const int ix0 = toCell(t.minX, gMinX, invX);
+                const int ix1 = toCell(t.maxX, gMinX, invX);
+                const int iy0 = toCell(t.minY, gMinY, invY);
+                const int iy1 = toCell(t.maxY, gMinY, invY);
                 for (int cy = iy0; cy <= iy1; ++cy) {
                     const size_t row = size_t(cy) * size_t(kN);
                     for (int cx = ix0; cx <= ix1; ++cx) {
@@ -1681,8 +1699,8 @@ inline LashWrapCache buildLashWrapCache(const Mesh& face, const Mesh& bl,
         double queryNearest(const V& p, double maxD2, vector<int>& stamp, int curStamp, LashFaceBind& bind) const {
             if (tris.empty()) return maxD2;
             double bestD2 = maxD2;
-            const int cx0 = std::clamp(int((p.x - gMinX) * invX), 0, kN - 1);
-            const int cy0 = std::clamp(int((p.y - gMinY) * invY), 0, kN - 1);
+            const int cx0 = toCell(p.x, gMinX, invX);
+            const int cy0 = toCell(p.y, gMinY, invY);
             auto evalCell = [&](int cx, int cy) {
                 const size_t cid = size_t(cy) * size_t(kN) + size_t(cx);
                 const int beg = cellOff[cid];
@@ -1706,11 +1724,11 @@ inline LashWrapCache buildLashWrapCache(const Mesh& face, const Mesh& bl,
             };
 
             for (int ring = 0; ring < kN; ++ring) {
-                const double r = std::sqrt(bestD2);
-                const int rx0 = std::clamp(int((p.x - r - gMinX) * invX), 0, kN - 1);
-                const int rx1 = std::clamp(int((p.x + r - gMinX) * invX), 0, kN - 1);
-                const int ry0 = std::clamp(int((p.y - r - gMinY) * invY), 0, kN - 1);
-                const int ry1 = std::clamp(int((p.y + r - gMinY) * invY), 0, kN - 1);
+                const double r = std::sqrt((std::max)(0.0, bestD2));
+                const int rx0 = toCell(p.x - r, gMinX, invX);
+                const int rx1 = toCell(p.x + r, gMinX, invX);
+                const int ry0 = toCell(p.y - r, gMinY, invY);
+                const int ry1 = toCell(p.y + r, gMinY, invY);
                 if (ring == 0) {
                     if (cx0 >= rx0 && cx0 <= rx1 && cy0 >= ry0 && cy0 <= ry1) evalCell(cx0, cy0);
                     continue;

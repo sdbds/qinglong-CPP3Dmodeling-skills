@@ -1,4 +1,5 @@
 """Exercise the CPU profile with only generated test artwork."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,9 +50,9 @@ class CpuTests(unittest.TestCase):
         self.work = Path(tmp.name)
         make_project(self.work)
 
-    def run_tool(self, script, *args, expect=0):
+    def run_tool(self, script, *args, expect=0, env=None):
         result = subprocess.run([sys.executable, "-B", script, *args], cwd=self.work,
-                                text=True, capture_output=True, timeout=300)
+                                env=env, text=True, capture_output=True, timeout=300)
         self.assertEqual(result.returncode, expect, (result.stdout + result.stderr)[-3500:])
 
     def test_view_sheet_and_missing_view(self):
@@ -109,17 +110,41 @@ class CpuTests(unittest.TestCase):
             self.assertTrue(doc["images"])
             self.assertEqual("VRMC_vrm" in doc.get("extensionsUsed", []), ext == "vrm")
 
+    @unittest.skipUnless(NATIVE, "requires a C++17 toolchain")
+    def test_multithread_byte_determinism(self):
+        main = self.work / "src/main.cpp"
+        main.write_text("#define BAKE_TEST\n" + main.read_text(encoding="utf-8"), encoding="utf-8")
+        # Build the stage 4 CPU bake harness once via run_cpu.py.
+        self.run_tool(CPU, "--stage", "4", "--", "bake",
+                      env={**os.environ, "AVATAR_THREADS": "1"})
+        binary = (self.work / "build" / ("avatar_cpu.exe" if os.name == "nt" else "avatar_cpu")).resolve()
+        digests = {}
+        for threads in ("1", "4"):
+            out_dir = self.work / f"det_t{threads}"
+            shutil.copytree(self.work / "views", out_dir / "views")
+            (out_dir / "build").mkdir()
+            res = subprocess.run([str(binary), "bake"], cwd=out_dir,
+                                 env={**os.environ, "AVATAR_THREADS": threads},
+                                 text=True, capture_output=True, timeout=180)
+            self.assertEqual(res.returncode, 0, (res.stdout + res.stderr)[-3500:])
+            digests[threads] = {
+                ext: hashlib.sha256((out_dir / "build" / f"stage4_assembled.{ext}").read_bytes()).hexdigest()
+                for ext in ("vrm", "glb")
+            }
+        self.assertEqual(digests["1"]["vrm"], digests["4"]["vrm"])
+        self.assertEqual(digests["1"]["glb"], digests["4"]["glb"])
+
     @unittest.skipUnless(NATIVE and os.environ.get("AVATAR_HEADLESS_TOOLS"),
                          "requires a C++17 toolchain and AVATAR_HEADLESS_TOOLS")
     def test_headless_verify_and_offline_preview(self):
         # Optional end-to-end check against an explicitly prepared production tools folder.
         build = self._build_stage3_and_stage4()
         tools = Path(os.environ["AVATAR_HEADLESS_TOOLS"]).resolve()
-        for stage, mode, ext in ((3, "clay", "glb"), (4, "stage4", "vrm")):
+        for stage, mode, ext in ((3, "clay,ortho", "glb"), (4, "stage4", "vrm")):
             out = build / "qa" / f"stage{stage}"
             model = build / f"stage{stage}_assembled.{ext}"
             subprocess.run(["node", tools / "verify_avatar.mjs", model, "--mode", mode,
-                            "--out", out, "--channel", "chromium", "--software"],
+                            "--out", out, "--channel", "auto" if os.name == "nt" else "chromium", "--software"],
                            cwd=self.work, check=True, timeout=300)
             report = json.loads((out / "verify_report.json").read_text(encoding="utf-8"))
             self.assertTrue(report["ok"])
@@ -127,6 +152,19 @@ class CpuTests(unittest.TestCase):
             self.assertFalse(report["gltfValidator"]["skipped"])
             self.assertEqual(report["gltfValidator"]["reportPath"],
                              (out / "gltf_validator.json").relative_to(self.work).as_posix())
+            if stage == 3:
+                evidence = report["clayNormals"]
+                self.assertEqual(evidence["modelSha256"], hashlib.sha256(model.read_bytes()).hexdigest())
+                self.assertEqual(len(evidence["views"]), 8)
+                for view, digest in evidence["views"].items():
+                    normal = out / "normals" / f"{view}.png"
+                    self.assertEqual(hashlib.sha256(normal.read_bytes()).hexdigest(), digest)
+                    with Image.open(normal) as image:
+                        self.assertEqual(image.size, (1024, 1024))
+                        if view.startswith("body_"):
+                            # The center of the test ellipsoid faces each camera, not a world-space axis.
+                            r, g, b = image.getpixel((512, 512))[:3]
+                            self.assertTrue(abs(r - 128) < 12 and abs(g - 128) < 12 and b > 248)
             images = list(out.glob("*.png"))
             self.assertTrue(images)
             for picture in images:

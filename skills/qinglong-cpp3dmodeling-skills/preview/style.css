@@ -114,16 +114,19 @@ canvas{display:block;width:100%;height:100%;touch-action:none;outline:none}
 .loading:before{content:"";display:inline-block;width:10px;height:10px;margin-right:8px;border:2px solid #ffffff50;border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 #notice{top:auto;bottom:13%;max-width:90%}
-#compareTools{position:absolute;top:15px;left:50%;transform:translateX(-50%);font-size:13px;gap:8px;padding-left:11px;width:330px;max-width:95%}
+#compareTools{position:absolute;top:15px;left:50%;transform:translateX(-50%);font-size:13px;gap:8px;padding-left:11px;width:368px;max-width:95%}
 #compareTools .seg button{padding:0}
 .compareLabels{position:absolute;top:67px;left:10px;right:10px;justify-content:space-between;pointer-events:none}
 .compareLabels span,#typeLabel{background:white;color:#46575c;padding:4px 8px;font-size:12px;border-radius:5px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;max-width:47%}
 .wipe #viewB{position:absolute;inset:0;z-index:1;clip-path:inset(0 calc(100% - var(--split,50%)) 0 0);border:0;pointer-events:none;background:inherit}
+.diff #viewB{position:absolute;inset:0;z-index:0;border:0;pointer-events:none;opacity:0}
+#canvasDiff{position:absolute;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;background:#0c1114}
+#diffStats{position:absolute;bottom:74px;left:50%;transform:translateX(-50%);z-index:2;pointer-events:none;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;background:rgba(16,24,28,.86);color:#f0f6f7;border:1px solid rgba(255,255,255,.16);box-shadow:0 2px 8px rgba(0,0,0,.22);white-space:nowrap}
 #divider,#seam{position:absolute;top:19%;bottom:18%;left:var(--split,50%);z-index:2}
 #divider{writing-mode:vertical-lr;opacity:0;width:38px;height:64%;transform:translateX(-50%);cursor:ew-resize;touch-action:none}
 #seam{top:15%;bottom:12%;width:2px;background:white;box-shadow:0 0 3px #23444655;display:grid;place-items:center;pointer-events:none}
 #seam svg{position:absolute;padding:6px;width:30px;height:30px;background:white;border-radius:50%;box-shadow:0 2px 5px #24353320}
-.wipe .compareLabels{z-index:2}
+.wipe .compareLabels,.diff .compareLabels{z-index:2}
 body[data-tab=compare] #cameraTools{z-index:2}
 #compareTools{z-index:2}
 footer{height:33px;gap:16px;flex:none;padding:0 18px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
@@ -273,6 +276,7 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12px;padding:0 15px}
   #qaHeader{top:9px;left:10px;right:10px}
   #evidence{padding:56px 8px 8px}
   .compareLabels{top:64px}
+  #diffStats{bottom:62px}
 }
 @media(max-width:380px){.brand{font-size:15px}#connection{padding-right:6px;margin-right:0}.controls{gap:0}.tool button{width:32px}.viewTools .seg button{width:auto}.connection{gap:0}nav button{font-size:13px;padding:0 4px}#cameraTools .seg button{padding:0 7px;width:auto}}
 @media(max-height:510px){header{height:43px;padding-bottom:0}nav{position:static;transform:none;width:auto;height:43px;margin:auto}nav button svg,.connection button#refresh,footer{display:none}.mobileBar{position:absolute;top:47px;left:0;z-index:1;padding:0}#player{padding:4px}#stepDescription{display:none}.viewTools{top:5px}.mobileBar button{font-size:0;gap:0;background:white}.mobileBar svg:last-child{display:none}.viewTools{left:76px}#qaHeader{left:75px;top:5px}#cameraTools{bottom:4px}#left,#right{padding-top:32px}}

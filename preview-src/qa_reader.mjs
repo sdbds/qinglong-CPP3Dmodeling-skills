@@ -100,7 +100,7 @@ function makeItem(id, report, fallback, titleKey = id) {
   const warnings = list(data?.warnings).map(explainIssue);
   let status = invalid ? 'error' : outcome(data);
   if (!invalid && status === 'manual' && !data?.status && fallback) status = outcome(fallback.data);
-  const issueCount = Math.max(issues.length, count(data?.failures), count(data?.errors));
+  const issueCount = Math.max(issues.length, count(data?.failures) + count(data?.errors));
   const warningCount = Math.max(warnings.length, count(data?.warnings));
   const summary = {
     error: t('报告无法读取'), missing: t('未找到检测报告'), skipped: t('此项已跳过'),

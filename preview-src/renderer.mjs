@@ -81,7 +81,11 @@ function disposeScene(root, extra = []) {
   });
   for (const mat of resources) {
     if (!mat?.isMaterial) continue;
-    for (const tex of [...Object.values(mat), ...Object.values(mat.uniforms || {}).map(u => u.value)]) {
+    for (const tex of [
+      ...Object.values(mat),
+      ...Object.values(mat.pbrMaps || {}),
+      ...Object.values(mat.uniforms || {}).map(u => u.value),
+    ]) {
       if (tex?.isTexture) {
         resources.add(tex);
         if (tex.image?.close) images.add(tex.image);
@@ -272,7 +276,7 @@ function makeRuler(model) {
   return group;
 }
 
-export async function createViewer(canvas, { onChange, onError } = {}) {
+export async function createViewer(canvas, { onChange, onError, onRender } = {}) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, preserveDrawingBuffer: true });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -284,7 +288,11 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
   const halfSpan = Math.tan(rad(baseFov / 2));
   const camera = new THREE.PerspectiveCamera(baseFov, 1, .005, 25);
   camera.position.z = 3;
+  const reducedMotionQuery = typeof window !== 'undefined' ? window.matchMedia?.('(prefers-reduced-motion: reduce)') : null;
+  let reducedMotion = !!reducedMotionQuery?.matches;
   const orbit = new OrbitControls(camera, canvas);
+  orbit.enableDamping = !reducedMotion;
+  orbit.dampingFactor = 0.085;
   orbit.minPolarAngle = .09;
   orbit.maxPolarAngle = Math.PI * .84;
   orbit.autoRotateSpeed = 1.65;
@@ -305,11 +313,28 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
   scene.environmentIntensity = .22;
 
   let environment, model, pending, clipPending, disposed = false, contextLost = false;
-  let request = 0, lastTick = 0, settleUntil = 0, internal = false;
+  let request = 0, lastTick = 0, settleUntil = 0, internal = false, stepping = false;
   let shader = 'toon', shot = 'body', light = DEFAULT_LIGHT, spin = false, wire = false, skeleton = false;
   let hair = ALL_HAIR, demoState = null, demoHair = null, demoLight = null, demoWire = false;
   const wireMat = new THREE.MeshBasicMaterial({ color: 0x064956, wireframe: true, transparent: true, depthWrite: false, opacity: .58 });
+  const prevPos = vec(), prevTarget = vec();
   const drawing = () => !disposed && !contextLost && model;
+
+  function onMotionChange(event) {
+    reducedMotion = !!event.matches;
+    orbit.enableDamping = !reducedMotion;
+    if (reducedMotion) {
+      orbit.autoRotate = false;
+      internal = true;
+      try {
+        orbit.update();
+      } finally {
+        internal = false;
+      }
+    }
+    refresh();
+  }
+  reducedMotionQuery?.addEventListener?.('change', onMotionChange);
 
   function setupEnvironment() {
     if (environment) return;
@@ -329,10 +354,24 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
     const now = performance.now();
     const dt = THREE.MathUtils.clamp((now - lastTick) / 1000, .001, .033);
     lastTick = now;
-    if (spin && !demoState) {
-      orbit.autoRotate = true;
-      orbit.update(dt);
-      orbit.autoRotate = false;
+    const spinning = spin && !demoState && !reducedMotion;
+    let dampingActive = false;
+    if (orbit.enableDamping || spinning) {
+      prevPos.copy(camera.position);
+      prevTarget.copy(orbit.target);
+      stepping = true;
+      orbit.autoRotate = spinning;
+      try {
+        orbit.update(dt);
+      } finally {
+        orbit.autoRotate = false;
+        stepping = false;
+      }
+      dampingActive = orbit.enableDamping && (
+        prevPos.distanceTo(camera.position) > 1e-5 ||
+        prevTarget.distanceTo(orbit.target) > 1e-5
+      );
+      if (dampingActive || spinning) onChange?.(getCamera());
     }
     const { center, size } = model;
     const scale = Math.max(...size.toArray()) / 1.65;
@@ -345,7 +384,8 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
       model.rig.updateRig();
     }
     renderer.render(scene, camera);
-    if ((spin && !demoState) || (model.vrm?.springBoneManager && now < settleUntil)) refresh();
+    onRender?.();
+    if (spinning || dampingActive || (model.vrm?.springBoneManager && now < settleUntil)) refresh();
   }
   function refresh(settle = 0) {
     if (settle) settleUntil = performance.now() + settle;
@@ -370,16 +410,22 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
   function setCamera(state) {
     if (!state) return;
     internal = true;
+    const prevDamping = orbit.enableDamping;
     try {
       shot = state.shot || shot;
       if (state.fitAspect > 0 && state.fitAspect !== fitAspect) {
         fitAspect = state.fitAspect;
         project();
       }
+      orbit.enableDamping = false;
+      orbit.update();
       camera.position.fromArray(state.position);
       orbit.target.fromArray(state.target);
       orbit.update();
-    } finally { internal = false; }
+    } finally {
+      orbit.enableDamping = prevDamping;
+      internal = false;
+    }
     refresh();
   }
   function shotView(name, { yaw, pitch, scale = 1, lift = 0 } = {}) {
@@ -398,6 +444,7 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
     }
   }
   orbit.addEventListener('change', () => {
+    if (stepping) return;
     if (!internal) onChange?.(getCamera());
     refresh();
   });
@@ -609,6 +656,7 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
       display();
       model.vrm?.update(1 / 60);
       renderer.render(scene, camera);
+      onRender?.();
       if (renderer.getContext().isContextLost()) throw new Error(t('WebGL 上下文不可用'));
     } catch (e) {
       candidate.dispose();
@@ -667,6 +715,7 @@ export async function createViewer(canvas, { onChange, onError } = {}) {
     cancelAnimationFrame(request);
     observer.disconnect();
     window.removeEventListener('resize', resize);
+    reducedMotionQuery?.removeEventListener?.('change', onMotionChange);
     canvas.removeEventListener('webglcontextlost', lost);
     canvas.removeEventListener('webglcontextrestored', restored);
     orbit.dispose();

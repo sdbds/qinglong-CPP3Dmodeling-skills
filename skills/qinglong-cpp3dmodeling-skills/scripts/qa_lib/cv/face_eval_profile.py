@@ -330,7 +330,9 @@ def evaluate_profile(
             ear_roi = np.zeros((OUT_H, OUT_W), dtype=bool)
             ear_roi[ey0:ey1, ex0:ex1] = True
             ref_lab = _get_lab(ref_d)
-            ref_grad = sobel_grad(ref_lab[..., 0])
+            gy0, gy1 = max(0, ey0 - 1), min(OUT_H, ey1 + 1)
+            gx0, gx1 = max(0, ex0 - 1), min(OUT_W, ex1 + 1)
+            ref_grad_roi = sobel_grad(ref_lab[gy0:gy1, gx0:gx1, 0])[ey0 - gy0:ey1 - gy0, ex0 - gx0:ex1 - gx0]
             w_vec = np.array([1.0, 2.0, 2.0], dtype=np.float32)
             ref_hr_list = list(ref_d.get("hair_labs") or [])
             if ref_hair_lab is not None:
@@ -371,7 +373,7 @@ def evaluate_profile(
             ear_interior_e1 = erode1(ref_ear)
             ear_interior_e2 = erode1(ear_interior_e1)
             ear_interior = ear_interior_e2 if int(ear_interior_e2.sum()) >= 40 else (ear_interior_e1 if np.any(ear_interior_e1) else ref_ear)
-            ear_lineart_px = int(np.sum((ref_grad > 4.0) & ear_interior))
+            ear_lineart_px = int(np.sum((ref_grad_roi > 4.0) & ear_interior[ey0:ey1, ex0:ex1]))
             ear_px_raw = int(ref_ear.sum())
             max_ear_no_hair = int(0.42 * (ey1 - ey0) * (ex1 - ex0))
             looks_like_ear = (

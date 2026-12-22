@@ -282,6 +282,8 @@ def align_view_1024(ref_path, ren_path, is_side_view=None):
     rr, rm, r_meta = _align_with_meta(rrgb, rmask, r_bounds, is_side_view=bool(is_side_view))
     mr, mm, m_meta = _align_with_meta(mrgb, mmask, m_bounds, is_side_view=bool(is_side_view))
     ays, axs = np.where(rm)
+    if len(ays) == 0:
+        raise ValueError("Empty foreground mask after 1024px alignment")
     r_meta["aligned_bbox"] = [int(axs.min()), int(ays.min()), int(axs.max()), int(ays.max())]
 
     rlab = rgb_to_lab(rr)

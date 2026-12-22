@@ -27,6 +27,24 @@ from .face_anchors import (
 
 def segment_profile_face(rgb, fg, facing_left=True, ref_skin_lab=None, mask_rgb=None, ref_prior=None, coarse_meta=None):
     H, W = fg.shape
+    if not np.any(fg):
+        empty = np.zeros((H, W), dtype=bool)
+        skin_default = np.array([86.0, 4.0, 4.0], dtype=np.float32)
+        hair_default = np.array([25.0, 0.0, 0.0], dtype=np.float32)
+        return {
+            "prof_skin": empty.copy(),
+            "prof_aperture": empty.copy(),
+            "chin_y": max(0, int(H * 0.68)),
+            "skin_lab": skin_default,
+            "hair_lab": hair_default,
+            "hair_labs": [hair_default],
+            "bridge_hair_labs": [hair_default],
+            "lab_c": np.zeros((H, W, 3), dtype=np.float32),
+            "used_semantic_mask": False,
+            "used_anchors": False,
+            "ref_skin_seg_suspect": True,
+            "crown_y_anchor_c": None,
+        }
     lab = rgb_to_lab(rgb)
     L = lab[..., 0]
     grad = sobel_grad(L)
@@ -307,8 +325,9 @@ def segment_profile_face(rgb, fg, facing_left=True, ref_skin_lab=None, mask_rgb=
         fx_y0, fx_y1 = int(H * 0.44), int(H * 0.66)
         fx_x_lo, fx_x_hi = 0, W
 
+    fx_y0 = min(H - 1, max(0, fx_y0))
     front_xs = []
-    for y in range(fx_y0, max(fx_y0 + 1, fx_y1)):
+    for y in range(fx_y0, min(H, max(fx_y0 + 1, fx_y1))):
         xs = np.where(fg[y, fx_x_lo:fx_x_hi] & (~non_face_mask[y, fx_x_lo:fx_x_hi]))[0]
         if len(xs) > 5:
             front_xs.append(fx_x_lo + (int(xs[0]) if facing_left else int(xs[-1])))

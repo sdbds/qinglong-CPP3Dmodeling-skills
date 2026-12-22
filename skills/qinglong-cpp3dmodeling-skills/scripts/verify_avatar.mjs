@@ -6,6 +6,7 @@
  *   clay          Stage 3: Neutral grey clay + clean quad-edge wireframe turnaround (front, side, back, 3/4)
  *   ortho         Stage 3-7: Clean camera-lit 8-view orthographic renders (head_*, body_*) + semantic face/hair masks (masks/head_*)
  *                            for check_silhouette.py, check_face_likeness.py, and check_body_likeness.py
+ *                 With clay on GLB: matching camera-space normals in normals/ for advisory Stage 3 comparison.
  *   hair_segments Stage 3B/4: 4-segment hair isolation sheet (stage3_hair_segments.png: Front/Side/Back/Top/All x 4 views)
  *                            + individual 1024px ortho renders (hair_segments/{front,side,back,top}/head_*.png)
  *   strip         Stage 3/5: Hide garments/gloves/shoes/socks to inspect bare body, 5 fingers, and feet
@@ -1420,11 +1421,13 @@ async function main() {
 
         function renderGrid(tiles, tileW, tileH, outputName, gridOpts = {}) {
           if (typeof contextLost !== 'undefined' && contextLost) return null;
+          if (!tiles.length) return '';
           const cols = Math.min(tiles.length, tiles.cols || 4);
           const rows = Math.ceil(tiles.length / cols);
           const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
           const maxVpDim = (maxVp && maxVp.length >= 2) ? Math.min(maxVp[0], maxVp[1]) : 4096;
           const maxRb = Math.max(1024, Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096, maxVpDim));
+          const dpr = renderer.getPixelRatio() || 1;
           let effTileW = tileW;
           let effTileH = tileH;
           if (cols * effTileW > maxRb || rows * effTileH > maxRb) {
@@ -1434,11 +1437,13 @@ async function main() {
           }
           const W = cols * effTileW, H = rows * effTileH;
           renderer.setSize(W, H);
-          const dbW = gl.drawingBufferWidth || W;
-          const dbH = gl.drawingBufferHeight || H;
-          if (dbW !== W || dbH !== H) {
-            effTileW = Math.max(1, Math.floor(dbW / cols));
-            effTileH = Math.max(1, Math.floor(dbH / rows));
+          const dbW = gl.drawingBufferWidth || Math.round(W * dpr);
+          const dbH = gl.drawingBufferHeight || Math.round(H * dpr);
+          const cssW = dbW / dpr;
+          const cssH = dbH / dpr;
+          if (Math.round(cssW) !== W || Math.round(cssH) !== H) {
+            effTileW = Math.max(1, Math.floor(cssW / cols));
+            effTileH = Math.max(1, Math.floor(cssH / rows));
           }
           const freezeShadowMap = Boolean(gridOpts.freezeShadowMap) && renderer.shadowMap.enabled;
           const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
@@ -1450,7 +1455,7 @@ async function main() {
           try {
             // Clear full framebuffer before scissored tile rendering so unused bottom-right slots never hold stale pixels
             renderer.setScissorTest(false);
-            renderer.setViewport(0, 0, dbW, dbH);
+            renderer.setViewport(0, 0, cssW, cssH);
             renderer.setClearColor(0xe9ecf2, 1);
             renderer.clear(true, true, true);
             renderer.setScissorTest(true);
@@ -1535,9 +1540,13 @@ async function main() {
             gl.readPixels(0, 0, dbW, dbH, gl.RGBA, gl.UNSIGNED_BYTE, fullBuf);
             for (const m of tileMeta) {
               if (!m.allowBlank || m.onAfterTile) {
-                const pxBuf = (tileMeta.length === 1 && m.vx === 0 && m.vy === 0 && effTileW === dbW && effTileH === dbH && !m.onAfterTile)
+                const rx = Math.round(m.vx * dpr);
+                const ry = Math.round(m.vy * dpr);
+                const rw = Math.max(1, Math.min(dbW - rx, Math.round(effTileW * dpr)));
+                const rh = Math.max(1, Math.min(dbH - ry, Math.round(effTileH * dpr)));
+                const pxBuf = (tileMeta.length === 1 && rx === 0 && ry === 0 && rw === dbW && rh === dbH && !m.onAfterTile)
                   ? fullBuf
-                  : extractTileRect(fullBuf, dbW, m.vx, m.vy, effTileW, effTileH);
+                  : extractTileRect(fullBuf, dbW, rx, ry, rw, rh);
                 if (!m.allowBlank) {
                   const stats = analyzeTileBlank(pxBuf, m.bgHex);
                   if (stats.nonBg < 4 && stats.contrast < 4) {
@@ -1601,6 +1610,10 @@ async function main() {
           missingBones = REQUIRED_54_HUMANOID_BONES.filter(b => !vrm.humanoid.getNormalizedBoneNode(b));
         }
 
+        const isFiniteBox3 = b =>
+          !b.isEmpty() &&
+          Number.isFinite(b.min.x) && Number.isFinite(b.min.y) && Number.isFinite(b.min.z) &&
+          Number.isFinite(b.max.x) && Number.isFinite(b.max.y) && Number.isFinite(b.max.z);
         const isEarOnlyToken = s => /(?:^|[^a-z])ears?(?:[^a-z]|$)/i.test(s) || animalEarRe.test(s);
         const pureFaceBox = new THREE.Box3();
         for (const o of hostMeshes) {
@@ -1619,7 +1632,7 @@ async function main() {
           }
         }
         const autoAnimalEarObjs = new Set();
-        if (!pureFaceBox.isEmpty()) {
+        if (isFiniteBox3(pureFaceBox)) {
           const pureFaceW = Math.max(1e-4, pureFaceBox.max.x - pureFaceBox.min.x);
           const pureFaceH = Math.max(1e-4, pureFaceBox.max.y - pureFaceBox.min.y);
           const pfBounds = {
@@ -1641,7 +1654,7 @@ async function main() {
               !isHeadAccTokens(low)
             ) {
               const earBox = new THREE.Box3().setFromObject(o);
-              if (!earBox.isEmpty()) {
+              if (isFiniteBox3(earBox)) {
                 const ebBounds = {
                   minX: earBox.min.x,
                   maxX: earBox.max.x,
@@ -1738,7 +1751,7 @@ async function main() {
             };
             const nonHeadMeshes = hostMeshes.filter(o => (origVis.get(o) ?? true) && !isHeadMeshOrMat(o));
             const setHeadOnly = on => {
-              if (headOnlyPortrait && !headBox.isEmpty()) {
+              if (headOnlyPortrait && headBoxValid) {
                 for (const o of nonHeadMeshes) o.visible = !on;
               }
             };
@@ -1816,6 +1829,12 @@ async function main() {
               }
 
               const orthoLightDist = Math.max(4.0, maxDim * 2.5);
+              const normalViews = [];
+              function renderOrtho(tiles, name) {
+                outputs[name] = renderGrid(tiles, 1024, 1024, name);
+                // Capture the exact projection used for this tile, including adaptive portrait crops.
+                if (!vrm && modesToRun.includes('clay')) normalViews.push([name, _rgOrthoCam.clone()]);
+              }
               setHeadOnly(true);
               for (const v of headViews) {
                 const rad = v.yaw * Math.PI / 180;
@@ -1835,7 +1854,7 @@ async function main() {
                   bg: 0xe9ecf2,
                 }];
                 tiles.cols = 1;
-                outputs[`head_${v.side}.png`] = renderGrid(tiles, 1024, 1024, `head_${v.side}.png`);
+                renderOrtho(tiles, `head_${v.side}.png`);
               }
               setHeadOnly(false);
 
@@ -1867,7 +1886,7 @@ async function main() {
                     bg: 0xe9ecf2,
                   }];
                   tiles.cols = 1;
-                  outputs[`body_${side}.png`] = renderGrid(tiles, 1024, 1024, `body_${side}.png`);
+                  renderOrtho(tiles, `body_${side}.png`);
                 }
               } else {
                 const warnMsg = `Skipping body_* ortho views because model height size.y=${size.y.toFixed(4)}m < 0.05m (empty/degenerate bounds).`;
@@ -1920,7 +1939,6 @@ async function main() {
                 else if (isHeadwearTokens(combined)) rgb = [1.0, 0.0, 1.0];
                 else if (!isVolCoreNonHair && isHairToken(combined)) rgb = [1.0, 0.0, 0.0];
                 else if (!isGenericMesh && !eyewearRe.test(combined) && isMouthToken(on)) rgb = [1.0, 1.0, 0.0];
-                else if (!isGenericMesh && !eyewearRe.test(combined) && isEyeToken(on)) rgb = [0.0, 0.0, 1.0];
                 else if (!isGenericMesh && isMouthToken(mn)) rgb = [1.0, 1.0, 0.0];
                 // Check isEyeToken(mn) before isFaceSkinToken(mn) so Face_Brow/Face_Lash/Head_Iris/Head_Eye paint BLUE
                 else if (!isGenericMesh && isEyeToken(mn)) rgb = [0.0, 0.0, 1.0];
@@ -1996,16 +2014,43 @@ async function main() {
                 type: THREE.UnsignedByteType,
                 depthBuffer: true,
               });
+              const maskCanvas = document.createElement('canvas');
+              maskCanvas.width = maskW;
+              maskCanvas.height = maskH;
               try {
-                const maskCanvas = document.createElement('canvas');
-                maskCanvas.width = maskW;
-                maskCanvas.height = maskH;
                 const maskCtx = maskCanvas.getContext('2d');
+                const imgData = maskCtx.createImageData(maskW, maskH);
                 const maskBytes = maskW * maskH * 4;
                 if (!_rgPixels || _rgPixels.length < maskBytes) {
                   _rgPixels = new Uint8Array(maskBytes);
                 }
                 const rawPx = _rgPixels.length === maskBytes ? _rgPixels : _rgPixels.subarray(0, maskBytes);
+
+                function captureData(camera, name, advisory = false) {
+                  scene.background.setHex(0x000000);
+                  renderer.setRenderTarget(maskRT);
+                  renderer.setScissorTest(false);
+                  renderer.setViewport(0, 0, maskW, maskH);
+                  renderer.clear();
+                  renderer.render(scene, camera);
+                  renderer.readRenderTargetPixels(maskRT, 0, 0, maskW, maskH, rawPx);
+                  renderer.setRenderTarget(null);
+                  if (contextLost) return;
+                  if (analyzeTileBlank(rawPx, 0x000000).nonBg < 4) {
+                    if (advisory) {
+                      localWarnings.push(`Blank clay normals in "${name}", skipping comparison`);
+                      return;
+                    }
+                    localErrors.push(`Blank semantic mask detected in "${name}"`);
+                  }
+                  const rowBytes = maskW * 4;
+                  for (let y = 0; y < maskH; y++) {
+                    const srcOff = (maskH - 1 - y) * rowBytes;
+                    imgData.data.set(rawPx.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+                  }
+                  maskCtx.putImageData(imgData, 0, 0);
+                  outputs[name] = maskCanvas.toDataURL('image/png').split(',')[1];
+                }
 
                 for (const v of headViews.slice(0, 3)) {
                   if (typeof contextLost !== 'undefined' && contextLost) break;
@@ -2027,30 +2072,35 @@ async function main() {
                   _rgOrthoCam.position.copy(_rgTarget).add(_rgPos);
                   _rgOrthoCam.lookAt(_rgTarget);
 
-                  scene.background.setHex(0x000000);
-                  renderer.setRenderTarget(maskRT);
-                  renderer.setScissorTest(false);
-                  renderer.setViewport(0, 0, maskW, maskH);
-                  renderer.clear();
-                  renderer.render(scene, _rgOrthoCam);
-                  renderer.readRenderTargetPixels(maskRT, 0, 0, maskW, maskH, rawPx);
-                  renderer.setRenderTarget(null);
-                  if (typeof contextLost !== 'undefined' && contextLost) break;
+                  captureData(_rgOrthoCam, `masks/head_${v.side}.png`);
+                }
 
-                  const stats = analyzeTileBlank(rawPx, 0x000000);
-                  if (stats.nonBg < 4) {
-                    localErrors.push(`Blank semantic mask detected in "masks/head_${v.side}.png"`);
+                if (normalViews.length && !contextLost) {
+                  // MeshNormalMaterial encodes interpolated view-space XYZ directly into the linear target.
+                  const smooth = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+                  const flat = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide, flatShading: true });
+                  try {
+                    for (const [obj, original] of origMats) {
+                      const surface = obj.geometry.hasAttribute('normal') ? smooth : flat;
+                      const skip = outlineMeshes.has(obj) || isEyeOverlayObj(obj);
+                      const material = m => skip || m?.isOutline ? invisibleMat : surface;
+                      obj.material = Array.isArray(original) ? original.map(material) : material(original);
+                    }
+                    for (const [name, camera] of normalViews) {
+                      if (contextLost) break;
+                      setHeadOnly(name.startsWith('head_'));
+                      captureData(camera, 'normals/' + name, true);
+                    }
+                  } catch (err) {
+                    localWarnings.push('Clay normal diagnostics unavailable: ' + err.message);
+                  } finally {
+                    smooth.dispose();
+                    flat.dispose();
                   }
-                  const imgData = maskCtx.createImageData(maskW, maskH);
-                  const rowBytes = maskW * 4;
-                  for (let y = 0; y < maskH; y++) {
-                    const srcOff = (maskH - 1 - y) * rowBytes;
-                    imgData.data.set(rawPx.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
-                  }
-                  maskCtx.putImageData(imgData, 0, 0);
-                  outputs[`masks/head_${v.side}.png`] = maskCanvas.toDataURL('image/png').split(',')[1];
                 }
               } finally {
+                maskCanvas.width = 0;
+                maskCanvas.height = 0;
                 try { renderer.setRenderTarget(null); } catch {}
                 if (maskRT) {
                   try { maskRT.dispose(); } catch {}
@@ -2293,6 +2343,8 @@ async function main() {
               if (!(typeof contextLost !== 'undefined' && contextLost)) {
                 outputs['stage3_hair_segments.png'] = sheetCanvas.toDataURL('image/png').split(',')[1];
               }
+              sheetCanvas.width = 0;
+              sheetCanvas.height = 0;
             } finally {
               try {
                 for (const [obj, origMat] of origMats.entries()) {
@@ -2772,6 +2824,7 @@ async function main() {
             }));
             exprTiles.cols = 7;
             outputs['stage6_expressions_sheet.png'] = renderGrid(exprTiles, 480, 520, 'stage6_expressions_sheet.png', { freezeShadowMap: true });
+            resetPose();
 
             const getExpressionMaxMorphDisp = exprName => {
               const expr = em?.getExpression(exprName);
@@ -3061,7 +3114,8 @@ async function main() {
       qaReport.errors.push('WebGL context lost during rendering');
     }
 
-    const fileEntries = Object.entries(result.files).filter(([, b64]) => Boolean(b64));
+    const files = Object.entries(result.files).filter(([, b64]) => Boolean(b64));
+    const fileEntries = files.filter(([name]) => !name.startsWith('normals/'));
     const dirs = new Set(fileEntries.map(([fname]) => path.dirname(path.join(opts.out, fname))));
     await Promise.all([...dirs].map(d => fs.mkdir(d, { recursive: true })));
     await Promise.all(fileEntries.map(async ([fname, b64]) => {
@@ -3078,6 +3132,22 @@ async function main() {
       console.log(`Saved ${displayPath(outPath)}`);
     }));
     qaReport.files.push(...fileEntries.map(([fname]) => fname));
+
+    const normals = files.filter(([name]) => name.startsWith('normals/'));
+    if (normals.length) {
+      qaReport.clayNormals = { modelSha256: createHash('sha256').update(modelBytes).digest('hex'), views: {} };
+      try {
+        await fs.mkdir(path.join(opts.out, 'normals'), { recursive: true });
+        for (const [name, b64] of normals) {
+          const bytes = Buffer.from(b64, 'base64');
+          await fs.writeFile(path.join(opts.out, name), bytes);
+          qaReport.clayNormals.views[path.basename(name, '.png')] = createHash('sha256').update(bytes).digest('hex');
+          qaReport.files.push(name);
+        }
+      } catch (err) {
+        qaReport.warnings.push('Could not save clay normals: ' + diagnostic(err));
+      }
+    }
 
     for (const w of qaReport.warnings) console.warn(`[warn] ${w}`);
     console.log(

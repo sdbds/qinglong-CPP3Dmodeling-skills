@@ -15,11 +15,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <limits>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace avatar::skinning {
 
@@ -774,9 +781,101 @@ inline VertexSkin accumulateKnnSkinCpu(const std::pair<double, int>* knn, int kU
     return vs;
 }
 
+inline unsigned detectHardwareWorkers() {
+    auto parseAvatarThreadsEnv = [](const char* raw, unsigned& outThreads) -> bool {
+        if (raw == nullptr || *raw == '\0') return false;
+        char* endp = nullptr;
+        const long parsed = std::strtol(raw, &endp, 10);
+        if (endp == raw) return false;
+        while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+        if (*endp != '\0' || parsed < 0L) return false;
+        if (parsed == 0L) {
+            outThreads = 1u;
+        } else {
+            outThreads = (parsed >= 16L) ? 16u : static_cast<unsigned>(parsed);
+        }
+        return true;
+    };
+#if defined(_MSC_VER)
+    {
+        char* raw = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&raw, &len, "AVATAR_THREADS") == 0 && raw != nullptr) {
+            std::string val(raw);
+            std::free(raw);
+            unsigned envThreads = 1u;
+            if (parseAvatarThreadsEnv(val.c_str(), envThreads)) {
+                return envThreads;
+            }
+        } else if (raw != nullptr) {
+            std::free(raw);
+        }
+    }
+#else
+    if (const char* raw = std::getenv("AVATAR_THREADS"); raw != nullptr) {
+        unsigned envThreads = 1u;
+        if (parseAvatarThreadsEnv(raw, envThreads)) {
+            return envThreads;
+        }
+    }
+#endif
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+#if defined(__linux__)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        const int affCount = CPU_COUNT(&cpuset);
+        if (affCount > 0) {
+            hw = (std::min)(hw, static_cast<unsigned>(affCount));
+        }
+    }
+    {
+        auto readCgroupCpuMax = [&](const std::string& path) -> bool {
+            std::ifstream cg(path);
+            std::string quotaStr;
+            long long period = 0;
+            if (!(cg >> quotaStr >> period)) return false;
+            if (quotaStr == "max" || period <= 0) return true;
+            char* endq = nullptr;
+            const long long quota = std::strtoll(quotaStr.c_str(), &endq, 10);
+            if (endq != quotaStr.c_str() && quota > 0) {
+                const long long capped = (quota / period) + ((quota % period) != 0 ? 1LL : 0LL);
+                const unsigned cgThreads = (capped > 1LL)
+                    ? static_cast<unsigned>((std::min)(capped, static_cast<long long>((std::numeric_limits<unsigned>::max)())))
+                    : 1u;
+                hw = (std::min)(hw, cgThreads);
+            }
+            return true;
+        };
+        bool cgLoaded = false;
+        {
+            std::ifstream procCg("/proc/self/cgroup");
+            std::string line;
+            while (std::getline(procCg, line)) {
+                if (line.rfind("0::/", 0) == 0) {
+                    std::string rel = line.substr(4);
+                    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n' || rel.back() == '/')) {
+                        rel.pop_back();
+                    }
+                    if (!rel.empty()) {
+                        cgLoaded = readCgroupCpuMax("/sys/fs/cgroup/" + rel + "/cpu.max");
+                    }
+                    break;
+                }
+            }
+        }
+        if (!cgLoaded) {
+            (void)readCgroupCpuMax("/sys/fs/cgroup/cpu.max");
+        }
+    }
+#endif
+    return (std::max)(1u, hw);
+}
+
 inline unsigned chooseThreadCount(int count, int minParallelCount, int minChunkPerThread = 1024) {
     if (count < minParallelCount || count <= 0) return 1u;
-    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned hw = detectHardwareWorkers();
     if (hw <= 1u) return 1u;
     const int safeChunk = (std::max)(1, minChunkPerThread);
     const unsigned byWork = unsigned((std::max)(1, count / safeChunk));
@@ -806,11 +905,25 @@ inline void parallelForIndexed(int count, unsigned nThreads, Fn&& fn) {
         fn(0u, 0, count);
         return;
     }
+    const int targetChunks = static_cast<int>(nThreads * 8u);
+    const int grain = (std::min)(count, (std::max)(64, count / (std::max)(1, targetChunks)));
+    const unsigned maxUseful = static_cast<unsigned>(1 + (count - 1) / grain);
+    const unsigned activeThreads = (std::min)(nThreads, maxUseful);
+    if (activeThreads <= 1u) {
+        fn(0u, 0, count);
+        return;
+    }
+    std::atomic<int> nextIdx{0};
     std::atomic<bool> errClaimed{false};
     std::exception_ptr workerErr;
-    auto runChunk = [&](unsigned t, int beg, int end) noexcept {
+    auto runWorker = [&](unsigned t) noexcept {
         try {
-            fn(t, beg, end);
+            while (!errClaimed.load(std::memory_order_relaxed)) {
+                const int beg = nextIdx.fetch_add(grain, std::memory_order_relaxed);
+                if (beg >= count) break;
+                const int end = (std::min)(count, beg + grain);
+                fn(t, beg, end);
+            }
         } catch (...) {
             if (!errClaimed.exchange(true, std::memory_order_acq_rel)) {
                 workerErr = std::current_exception();
@@ -819,21 +932,16 @@ inline void parallelForIndexed(int count, unsigned nThreads, Fn&& fn) {
     };
     {
         vector<std::thread> workers;
-        workers.reserve(nThreads - 1u);
+        workers.reserve(activeThreads - 1u);
         detail::ThreadJoinGuard joinGuard(workers);
-        const int chunk = (count + int(nThreads) - 1) / int(nThreads);
-        for (unsigned t = 0; t + 1u < nThreads; ++t) {
-            const int beg = int(t) * chunk;
-            const int end = (std::min)(count, beg + chunk);
-            if (beg < end) {
-                workers.emplace_back(runChunk, t, beg, end);
+        for (unsigned t = 0; t + 1u < activeThreads; ++t) {
+            try {
+                workers.emplace_back(runWorker, t);
+            } catch (const std::system_error&) {
+                break;
             }
         }
-        const unsigned lastT = nThreads - 1u;
-        const int lastBeg = int(lastT) * chunk;
-        if (lastBeg < count) {
-            runChunk(lastT, lastBeg, count);
-        }
+        runWorker(activeThreads - 1u);
     }
     if (workerErr) std::rethrow_exception(workerErr);
 }
@@ -1726,18 +1834,7 @@ inline MeshSkin skinHairWithSpringChains(const Mesh& hair, const skeleton_templa
     if (multiTableSize > 0 && size_t(evalThreads) * multiTableSize > 4000000u) {
         evalThreads = (std::max)(1u, unsigned(4000000u / multiTableSize));
     }
-    vector<vector<double>> tlsSumDist(evalThreads > 1u ? evalThreads : 0u);
-
-    detail::parallelForIndexed(nV, evalThreads, [&](unsigned tIdx, int beg, int end) {
-        double* localSum = nullptr;
-        if (multiTableSize > 0) {
-            if (evalThreads > 1u) {
-                tlsSumDist[tIdx].assign(multiTableSize, 0.0);
-                localSum = tlsSumDist[tIdx].data();
-            } else {
-                localSum = compSumDist.data();
-            }
-        }
+    auto evalRange = [&](int beg, int end, double* localSum) {
         for (int i = beg; i < end; ++i) {
             const V p = hair.p[size_t(i)];
             const int mc = multiCompId[size_t(compOfVert[size_t(i)])];
@@ -1765,13 +1862,60 @@ inline MeshSkin skinHairWithSpringChains(const Mesh& hair, const skeleton_templa
             best1[size_t(i)] = b1;
             best2[size_t(i)] = has2 ? b2 : b1;
         }
-    });
-    if (evalThreads > 1u && multiTableSize > 0) {
-        for (unsigned t = 0; t < evalThreads; ++t) {
-            const auto& loc = tlsSumDist[t];
-            if (loc.size() == multiTableSize) {
-                for (size_t idx = 0; idx < multiTableSize; ++idx) {
-                    compSumDist[idx] += loc[idx];
+    };
+
+    if (evalThreads <= 1u || nV <= 0) {
+        evalRange(0, nV, multiTableSize > 0 ? compSumDist.data() : nullptr);
+    } else {
+        // Deterministic static chunk partitioning + fixed-order chunk reduction so FP64
+        // accumulation order in compSumDist never varies with OS thread scheduling.
+        const unsigned nChunks = evalThreads;
+        vector<vector<double>> chunkSumDist(multiTableSize > 0 ? nChunks : 0u);
+        std::atomic<unsigned> nextChunk{0u};
+        std::atomic<bool> errClaimed{false};
+        std::exception_ptr workerErr;
+        auto runWorker = [&]() noexcept {
+            try {
+                while (!errClaimed.load(std::memory_order_relaxed)) {
+                    const unsigned c = nextChunk.fetch_add(1u, std::memory_order_relaxed);
+                    if (c >= nChunks) break;
+                    const int beg = static_cast<int>((static_cast<int64_t>(nV) * static_cast<int64_t>(c)) / static_cast<int64_t>(nChunks));
+                    const int end = static_cast<int>((static_cast<int64_t>(nV) * static_cast<int64_t>(c + 1u)) / static_cast<int64_t>(nChunks));
+                    if (beg >= end) continue;
+                    double* localSum = nullptr;
+                    if (multiTableSize > 0) {
+                        chunkSumDist[c].assign(multiTableSize, 0.0);
+                        localSum = chunkSumDist[c].data();
+                    }
+                    evalRange(beg, end, localSum);
+                }
+            } catch (...) {
+                if (!errClaimed.exchange(true, std::memory_order_acq_rel)) {
+                    workerErr = std::current_exception();
+                }
+            }
+        };
+        {
+            vector<std::thread> workers;
+            workers.reserve(evalThreads - 1u);
+            detail::detail::ThreadJoinGuard joinGuard(workers);
+            for (unsigned t = 0; t + 1u < evalThreads; ++t) {
+                try {
+                    workers.emplace_back(runWorker);
+                } catch (const std::system_error&) {
+                    break;
+                }
+            }
+            runWorker();
+        }
+        if (workerErr) std::rethrow_exception(workerErr);
+        if (multiTableSize > 0) {
+            for (unsigned c = 0; c < nChunks; ++c) {
+                const auto& loc = chunkSumDist[c];
+                if (loc.size() == multiTableSize) {
+                    for (size_t idx = 0; idx < multiTableSize; ++idx) {
+                        compSumDist[idx] += loc[idx];
+                    }
                 }
             }
         }

@@ -800,6 +800,7 @@ inline void insetChestLoops(
             const double h = evalDomeHeight(rho, th);
             const double pz = zRib.eval(px, py) + h;
             m.p[idx] = baseCenter + uLat * px + uUp * py + nBase * pz;
+            clampSternumSafe(m.p[idx], 1.0);
         }
     }
 }

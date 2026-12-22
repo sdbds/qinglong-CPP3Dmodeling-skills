@@ -56,7 +56,12 @@ inline double smootherstep(double a, double b, double x) {
     double t = sat((x - a) / (b - a));
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
-inline double gauss(double x, double w) { return bell(x / w); }
+inline double gauss(double x, double w) {
+    if (!std::isfinite(w)) return 0.0;
+    const double aw = std::abs(w);
+    if (aw <= 1e-12) return 0.0;
+    return bell(x / (std::max)(aw, 1e-12));
+}
 
 enum class HeadArchetype : int {
     AnimeStandard  = 0,
@@ -2631,7 +2636,7 @@ inline HeadPack build(const HeadParams& p = {}) {
             if (p.buildBrows) {
                 vector<std::array<double, 4>> brow;
                 double yBrowBase = pack.leftEyeCenter.y + p.browOffsetYMm;
-                double browSlope = std::tan(rad(p.browSlopeDeg));
+                double browSlope = std::tan(rad(std::clamp(p.browSlopeDeg, -65.0, 65.0)));
                 for (int i = 0; i <= 14; ++i) {
                     double t = i / 14.0;
                     double bx = mix(p.eyeCenterX - p.eyeHalfW * 1.02, p.eyeCenterX + p.eyeHalfW * 1.24, t);

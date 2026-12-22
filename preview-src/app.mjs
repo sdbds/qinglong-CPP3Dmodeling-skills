@@ -11,7 +11,11 @@ const segments={base:'底壳',front:'前发',side:'侧发',back:'后发',top:'�
 const controls={mode:'toon',shot:'body',spin:false,bones:false,wire:false,angle:-28,hair:Object.keys(segments)};
 let catalog, v, model, info, reports=[], qa, quality, mode='live', check, viewer, secondary;
 let selected='', file='', comparison, cachedModel='', timer, busy=false, queued=false, lastError='', token=0;
-let revision='', clipMode=false;
+let revision='', compareMode='side', diffRaf=0, splitRaf=0, diffImage=null;
+const diffBufA=document.createElement('canvas'), diffBufB=document.createElement('canvas');
+const diffCtxA=diffBufA.getContext('2d',{willReadFrequently:true});
+const diffCtxB=diffBufB.getContext('2d',{willReadFrequently:true});
+const diffCtx=$('#canvasDiff').getContext('2d',{alpha:false});
 const player=createPlayer(()=>info && viewer,i=>panel.step(i),changeItem);
 const panel=createPanel((item)=>enter('qa',item),player);
 
@@ -145,6 +149,7 @@ async function poll() {
       viewer ??= await createViewer($('#canvasA'),{
         onChange:camera=>{if(mode==='compare') secondary?.setCamera(camera)},
         onError:e=>notify(e.message),
+        onRender:()=>{if(mode==='compare' && compareMode==='diff') scheduleDiff()},
       });
       metadata=await viewer.load(target.url);
       cachedModel=target.url;
@@ -280,17 +285,87 @@ function comparisonOptions(){
   const order=x=>Math.abs(x.stage-v.stage)*10+(x.candidate===v.candidate || x.label===v.candidate?2:0);
   return catalog.versions.filter(x=>x.id!==v.id && x.models.length).reverse().sort((a,b)=>order(a)-order(b));
 }
-function splitMode(useWipe) {
-  clipMode=useWipe;
-  const on=mode==='compare' && useWipe;
-  $('#workspace').classList.toggle('wipe',on);
-  $('#divider').hidden=$('#seam').hidden=!on;
-  press($('#side'),!on);
-  press($('#wipe'),on);
-  if(mode==='compare') requestAnimationFrame(()=>{
+function clearDiff(free=false) {
+  if(diffRaf) { cancelAnimationFrame(diffRaf); diffRaf=0; }
+  const out=$('#canvasDiff');
+  if(free) {
+    diffBufA.width=diffBufB.width=out.width=0;
+    diffBufA.height=diffBufB.height=out.height=0;
+    diffImage=null;
+  } else if(out.width && out.height) {
+    diffCtx.fillStyle='#000';
+    diffCtx.fillRect(0,0,out.width,out.height);
+  }
+  $('#diffStats').textContent='MAE 0.00 · 0.0%';
+}
+function scheduleDiff() {
+  if(mode!=='compare' || compareMode!=='diff' || !viewer || !secondary) return;
+  if($('#canvasB').style.visibility==='hidden') return;
+  if(!diffRaf) diffRaf=requestAnimationFrame(renderDiff);
+}
+function renderDiff() {
+  diffRaf=0;
+  if(mode!=='compare' || compareMode!=='diff' || !viewer || !secondary) return;
+  const a=$('#canvasA'), b=$('#canvasB'), out=$('#canvasDiff');
+  if(!a.width || !a.height || !b.width || !b.height || b.style.visibility==='hidden') return;
+  if(a.width!==b.width || a.height!==b.height) return;
+  const srcW=a.width, srcH=a.height;
+  const maxDim=Math.max(srcW,srcH);
+  const scale=maxDim>1024?1024/maxDim:1;
+  const w=Math.max(1,Math.round(srcW*scale)), h=Math.max(1,Math.round(srcH*scale));
+  if(diffBufA.width!==w || diffBufA.height!==h || out.width!==w || out.height!==h) {
+    diffBufA.width=diffBufB.width=out.width=w;
+    diffBufA.height=diffBufB.height=out.height=h;
+    diffImage=diffCtx.createImageData(w,h);
+  }
+  diffCtxA.fillStyle='#eef2f4';
+  diffCtxB.fillStyle='#eef2f4';
+  diffCtxA.fillRect(0,0,w,h);
+  diffCtxB.fillRect(0,0,w,h);
+  diffCtxA.drawImage(a,0,0,w,h);
+  diffCtxB.drawImage(b,0,0,w,h);
+  const da=diffCtxA.getImageData(0,0,w,h).data;
+  const db=diffCtxB.getImageData(0,0,w,h).data;
+  const dst=diffImage.data;
+  const total=w*h;
+  let sumAbs=0, changed=0;
+  for(let i=0;i<dst.length;i+=4) {
+    const dr=Math.abs(da[i]-db[i]);
+    const dg=Math.abs(da[i+1]-db[i+1]);
+    const dbv=Math.abs(da[i+2]-db[i+2]);
+    sumAbs+=dr+dg+dbv;
+    if(dr>=2 || dg>=2 || dbv>=2) changed++;
+    dst[i]=dr>15?255:dr<<4;
+    dst[i+1]=dg>15?255:dg<<4;
+    dst[i+2]=dbv>15?255:dbv<<4;
+    dst[i+3]=255;
+  }
+  diffCtx.putImageData(diffImage,0,0);
+  const mae=sumAbs/(total*3);
+  const pct=(changed*100)/total;
+  $('#diffStats').textContent=`MAE ${mae.toFixed(2)} · ${pct.toFixed(1)}%`;
+}
+function splitMode(nextMode) {
+  compareMode=nextMode;
+  if(splitRaf) { cancelAnimationFrame(splitRaf); splitRaf=0; }
+  const inCompare=mode==='compare';
+  const isWipe=inCompare && nextMode==='wipe';
+  const isDiff=inCompare && nextMode==='diff';
+  $('#workspace').classList.toggle('wipe',isWipe);
+  $('#workspace').classList.toggle('diff',isDiff);
+  $('#divider').hidden=$('#seam').hidden=!isWipe;
+  $('#canvasDiff').hidden=$('#diffStats').hidden=!isDiff;
+  if(!isDiff) clearDiff(true);
+  press($('#side'),nextMode==='side');
+  press($('#wipe'),nextMode==='wipe');
+  press($('#diff'),nextMode==='diff');
+  if(inCompare) splitRaf=requestAnimationFrame(()=>{
+    splitRaf=0;
+    if(mode!=='compare') return;
     viewer.resize();
     secondary?.resize();
     secondary?.setCamera(viewer.getCamera());
+    if(compareMode==='diff') scheduleDiff();
   });
 }
 function moveLine(percent) {
@@ -308,8 +383,9 @@ $('#divider').onpointerdown=e=>{
   };
   input.onlostpointercapture=()=>input.onpointermove=null;
 };
-$('#side').onclick=()=>splitMode(false);
-$('#wipe').onclick=()=>splitMode(true);
+$('#side').onclick=()=>splitMode('side');
+$('#wipe').onclick=()=>splitMode('wipe');
+$('#diff').onclick=()=>splitMode('diff');
 $('#compareVersion').onchange=e=>compare(e.target.value);
 async function compare(id) {
   const seq=++token;
@@ -322,11 +398,13 @@ async function compare(id) {
   $('#labelB').textContent=t('对照加载中');
   $('#viewB').hidden=false;
   $('#canvasB').style.visibility='hidden';
-  splitMode(clipMode);
+  clearDiff();
+  splitMode(compareMode);
   try {
     secondary ??= await createViewer($('#canvasB'),{
       onChange:state=>{ if(mode==='compare') viewer.setCamera(state) },
-      onError:e=>notify(e.message)
+      onError:e=>notify(e.message),
+      onRender:()=>{ if(mode==='compare' && compareMode==='diff') scheduleDiff() },
     });
     if(seq!==token) return;
     await secondary.load(chosen.url);
@@ -337,8 +415,10 @@ async function compare(id) {
     $('#labelB').title=chosen.path;
     $('#canvasB').style.visibility='';
     updateTools();
+    if(compareMode==='diff') scheduleDiff();
   } catch(e) {
     if(seq===token) {
+      clearDiff();
       $('#labelB').textContent=t('对照文件不可用');
       notify(e.message);
     }
@@ -364,7 +444,7 @@ function enter(name, item,play=true,idx=0) {
   for(const btn of all('[data-tab]')) press(btn,btn.dataset.tab===mode);
   if(name!=='compare') {
     token++;
-    splitMode(clipMode);
+    splitMode(compareMode);
     secondary?.dispose();
     secondary=null;
   }

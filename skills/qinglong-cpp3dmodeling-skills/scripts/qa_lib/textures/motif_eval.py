@@ -357,7 +357,15 @@ def evaluate_garment_motifs(details_path, view_contexts, out_sheet=None, allow_c
         pal_reports = []
         pal_failed = []
         is_metallic_motif = bool(tokenize_set(f"{mid} {kind} {desc}") & _METALLIC_MOTIF_TOKENS)
-        exp_hexes = m.get("expected_colors_hex") or []
+        raw_exp_hexes = m.get("expected_colors_hex")
+        if raw_exp_hexes is None:
+            exp_hexes = []
+        elif isinstance(raw_exp_hexes, (list, tuple)):
+            exp_hexes = raw_exp_hexes
+        else:
+            raise ValueError(
+                f"expected_colors_hex for motif '{mid}' must be a list or tuple of hex strings, got {type(raw_exp_hexes).__name__}"
+            )
         if exp_hexes:
             mlab_pad = np.pad(mlab_roi, ((_PAL_RAD, _PAL_RAD), (_PAL_RAD, _PAL_RAD), (0, 0)), mode="constant", constant_values=0.0)
             mm_pad = np.pad(mm_roi, ((_PAL_RAD, _PAL_RAD), (_PAL_RAD, _PAL_RAD)), mode="constant", constant_values=False)

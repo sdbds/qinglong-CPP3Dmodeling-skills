@@ -40,7 +40,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -56,6 +58,9 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #if defined(__has_include)
 #  if __has_include("third_party/json.hpp")
@@ -2388,6 +2393,98 @@ struct ThreadJoinGuard {
     ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
 };
 
+inline unsigned detectHardwareWorkers() {
+    auto parseAvatarThreadsEnv = [](const char* raw, unsigned& outThreads) -> bool {
+        if (raw == nullptr || *raw == '\0') return false;
+        char* endp = nullptr;
+        const long parsed = std::strtol(raw, &endp, 10);
+        if (endp == raw) return false;
+        while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+        if (*endp != '\0' || parsed < 0L) return false;
+        if (parsed == 0L) {
+            outThreads = 1u;
+        } else {
+            outThreads = (parsed >= 16L) ? 16u : static_cast<unsigned>(parsed);
+        }
+        return true;
+    };
+#if defined(_MSC_VER)
+    {
+        char* raw = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&raw, &len, "AVATAR_THREADS") == 0 && raw != nullptr) {
+            std::string val(raw);
+            std::free(raw);
+            unsigned envThreads = 1u;
+            if (parseAvatarThreadsEnv(val.c_str(), envThreads)) {
+                return envThreads;
+            }
+        } else if (raw != nullptr) {
+            std::free(raw);
+        }
+    }
+#else
+    if (const char* raw = std::getenv("AVATAR_THREADS"); raw != nullptr) {
+        unsigned envThreads = 1u;
+        if (parseAvatarThreadsEnv(raw, envThreads)) {
+            return envThreads;
+        }
+    }
+#endif
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+#if defined(__linux__)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        const int affCount = CPU_COUNT(&cpuset);
+        if (affCount > 0) {
+            hw = (std::min)(hw, static_cast<unsigned>(affCount));
+        }
+    }
+    {
+        auto readCgroupCpuMax = [&](const std::string& path) -> bool {
+            std::ifstream cg(path);
+            std::string quotaStr;
+            long long period = 0;
+            if (!(cg >> quotaStr >> period)) return false;
+            if (quotaStr == "max" || period <= 0) return true;
+            char* endq = nullptr;
+            const long long quota = std::strtoll(quotaStr.c_str(), &endq, 10);
+            if (endq != quotaStr.c_str() && quota > 0) {
+                const long long capped = (quota / period) + ((quota % period) != 0 ? 1LL : 0LL);
+                const unsigned cgThreads = (capped > 1LL)
+                    ? static_cast<unsigned>((std::min)(capped, static_cast<long long>((std::numeric_limits<unsigned>::max)())))
+                    : 1u;
+                hw = (std::min)(hw, cgThreads);
+            }
+            return true;
+        };
+        bool cgLoaded = false;
+        {
+            std::ifstream procCg("/proc/self/cgroup");
+            std::string line;
+            while (std::getline(procCg, line)) {
+                if (line.rfind("0::/", 0) == 0) {
+                    std::string rel = line.substr(4);
+                    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n' || rel.back() == '/')) {
+                        rel.pop_back();
+                    }
+                    if (!rel.empty()) {
+                        cgLoaded = readCgroupCpuMax("/sys/fs/cgroup/" + rel + "/cpu.max");
+                    }
+                    break;
+                }
+            }
+        }
+        if (!cgLoaded) {
+            (void)readCgroupCpuMax("/sys/fs/cgroup/cpu.max");
+        }
+    }
+#endif
+    return (std::max)(1u, hw);
+}
+
 template <typename Fn, typename SpawnFn>
 inline void runParallelSlicesWithSpawner(int totalCount, size_t nThreads, Fn&& fn, SpawnFn&& spawn) {
     if (totalCount <= 0) return;
@@ -2395,11 +2492,26 @@ inline void runParallelSlicesWithSpawner(int totalCount, size_t nThreads, Fn&& f
         fn(0, totalCount);
         return;
     }
+    const size_t clampedThreads = (std::min)(nThreads, size_t(16));
+    const int targetChunks = static_cast<int>(clampedThreads * 8u);
+    const int grain = (std::min)(totalCount, (std::max)(16, totalCount / (std::max)(1, targetChunks)));
+    const size_t maxUseful = static_cast<size_t>(1 + (totalCount - 1) / grain);
+    const size_t activeThreads = (std::min)(clampedThreads, maxUseful);
+    if (activeThreads <= 1) {
+        fn(0, totalCount);
+        return;
+    }
+    std::atomic<int> nextIdx{0};
     std::atomic<bool> errClaimed{false};
     std::exception_ptr workerErr;
-    auto runSliceSafe = [&](int beg, int end) noexcept {
+    auto runWorker = [&]() noexcept {
         try {
-            fn(beg, end);
+            while (!errClaimed.load(std::memory_order_relaxed)) {
+                const int beg = nextIdx.fetch_add(grain, std::memory_order_relaxed);
+                if (beg >= totalCount) break;
+                const int end = (std::min)(totalCount, beg + grain);
+                fn(beg, end);
+            }
         } catch (...) {
             if (!errClaimed.exchange(true, std::memory_order_acq_rel)) {
                 workerErr = std::current_exception();
@@ -2408,23 +2520,18 @@ inline void runParallelSlicesWithSpawner(int totalCount, size_t nThreads, Fn&& f
     };
     {
         vector<std::thread> workers;
-        workers.reserve(nThreads - 1);
+        workers.reserve(activeThreads - 1);
         ThreadJoinGuard joinGuard(workers);
-        for (size_t t = 0; t < nThreads; ++t) {
-            const int beg = int((size_t(totalCount) * t) / nThreads);
-            const int end = int((size_t(totalCount) * (t + 1)) / nThreads);
-            if (t + 1 < nThreads) {
-                try {
-                    workers.push_back(spawn([&runSliceSafe, beg, end]() noexcept {
-                        runSliceSafe(beg, end);
-                    }));
-                } catch (const std::system_error&) {
-                    runSliceSafe(beg, end);
-                }
-            } else {
-                runSliceSafe(beg, end);
+        for (size_t t = 0; t + 1 < activeThreads; ++t) {
+            try {
+                workers.push_back(spawn([&runWorker]() noexcept {
+                    runWorker();
+                }));
+            } catch (const std::system_error&) {
+                break;
             }
         }
+        runWorker();
     }
     if (workerErr) std::rethrow_exception(workerErr);
 }
@@ -5826,7 +5933,7 @@ inline void transferNormalsAndAoMesh(
             }
         };
         // Lock-free vertex-chunk parallelism for CPU fallback (OPT-3, zero shared writes, bit-exact parity).
-        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned hw = detectHardwareWorkers();
         const size_t nThreads = (nv >= 2048 && hw > 1)
             ? (std::min)(size_t((std::min)(hw, 16u)), size_t(nv / 512))
             : 1;
@@ -6753,6 +6860,9 @@ inline HairPack buildHairFromPlanIR(HairSpec& spec, const HairPlanIR& plan, cons
 inline HairPlanIR parseHairPlanIRJson(const string& jsonText) {
     using nlohmann::json;
     const json j = json::parse(jsonText);
+    if (!j.is_object()) {
+        throw std::runtime_error("hair_template: HairPlanIR JSON root must be an object");
+    }
     HairPlanIR plan;
     auto rdD = [](const json& obj, const char* key, double& dst) {
         if (obj.is_object() && obj.contains(key) && obj[key].is_number()) {
@@ -6761,7 +6871,21 @@ inline HairPlanIR parseHairPlanIRJson(const string& jsonText) {
         }
     };
     auto rdI = [](const json& obj, const char* key, int& dst) {
-        if (obj.is_object() && obj.contains(key) && obj[key].is_number_integer()) dst = obj[key].get<int>();
+        if (obj.is_object() && obj.contains(key) && obj[key].is_number_integer()) {
+            const auto& v = obj[key];
+            if (v.is_number_unsigned()) {
+                const uint64_t uv = v.get<uint64_t>();
+                if (uv <= static_cast<uint64_t>((std::numeric_limits<int>::max)())) {
+                    dst = static_cast<int>(uv);
+                }
+            } else {
+                const int64_t iv = v.get<int64_t>();
+                if (iv >= static_cast<int64_t>((std::numeric_limits<int>::min)()) &&
+                    iv <= static_cast<int64_t>((std::numeric_limits<int>::max)())) {
+                    dst = static_cast<int>(iv);
+                }
+            }
+        }
     };
     auto rdB = [](const json& obj, const char* key, bool& dst) {
         if (obj.is_object() && obj.contains(key) && obj[key].is_boolean()) dst = obj[key].get<bool>();
@@ -7128,11 +7252,18 @@ inline HairPlanIR parseHairPlanIRJson(const string& jsonText) {
 }
 
 inline HairPlanIR loadHairPlanIRFile(const string& jsonPath) {
-    std::ifstream ifs(jsonPath, std::ios::binary);
+    std::ifstream ifs(std::filesystem::u8path(jsonPath), std::ios::binary);
     if (!ifs) throw std::runtime_error("hair_template: failed to open HairPlanIR file: " + jsonPath);
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    return parseHairPlanIRJson(oss.str());
+    string text = oss.str();
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEFu &&
+        static_cast<unsigned char>(text[1]) == 0xBBu &&
+        static_cast<unsigned char>(text[2]) == 0xBFu) {
+        text.erase(0, 3);
+    }
+    return parseHairPlanIRJson(text);
 }
 
 inline HairPack buildHairFromJsonFile(HairSpec& spec, const string& jsonPath, const FinalizeOptions& finOpt = {}) {
@@ -7355,7 +7486,7 @@ inline HairMapSet bakeHairMapsV2(const HairBakeSpec& bp = {}) {
         };
 
         // Lock-free horizontal scanline parallelism for CPU fallback (OPT-3, zero shared writes, bit-exact parity).
-        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned hw = detail::detectHardwareWorkers();
         const size_t nPx = size_t(S) * size_t(S);
         const size_t nThreads = (nPx >= 65536 && hw > 1)
             ? (std::min)(size_t((std::min)(hw, 16u)), size_t(S))

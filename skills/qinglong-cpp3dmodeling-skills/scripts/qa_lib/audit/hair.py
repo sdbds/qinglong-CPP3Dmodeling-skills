@@ -519,8 +519,15 @@ def _audit_strand_profile(
         t_dir = (t_vec / t_norm) if t_norm > 1e-5 else np.array([0.0, -1.0, 0.0], dtype=np.float64)
         rel_p = slab_p - slab_p.mean(axis=0)[None, :]
         proj_p = rel_p - (rel_p @ t_dir)[:, None] * t_dir[None, :]
-        cov_p = (proj_p.T @ proj_p) / max(1, len(proj_p) - 1)
-        _, evecs_p = np.linalg.eigh(cov_p)
+        p_max = float(np.max(np.abs(proj_p))) if len(proj_p) > 0 else 0.0
+        proj_s = (proj_p / p_max) if (np.isfinite(p_max) and p_max > 1e6) else proj_p
+        cov_p = (proj_s.T @ proj_s) / max(1, len(proj_s) - 1)
+        if not np.all(np.isfinite(cov_p)):
+            continue
+        try:
+            _, evecs_p = np.linalg.eigh(cov_p)
+        except np.linalg.LinAlgError:
+            continue
         minor_proj = proj_p @ evecs_p[:, 1]
         major_proj = proj_p @ evecs_p[:, 2]
         thick_mm = float(np.percentile(minor_proj, 98) - np.percentile(minor_proj, 2)) * 1000.0
@@ -734,14 +741,19 @@ def audit_hair_geometry(world_prims, fwd_sign=1.0):
                     elif c_tris == max_non_card_tris and c_clean_canopy:
                         max_non_card_clean_canopy = True
 
+                pca_ext = sorted((span_x, span_y, span_z))
                 if len(cp) >= 6:
                     cp_rel = cp - cp.mean(axis=0)[None, :]
-                    cov_cp = (cp_rel.T @ cp_rel) / max(1, len(cp_rel) - 1)
-                    _, evecs_cp = np.linalg.eigh(cov_cp)
-                    proj_cp = cp_rel @ evecs_cp
-                    pca_ext = sorted(float(proj_cp[:, ax].max() - proj_cp[:, ax].min()) for ax in range(3))
-                else:
-                    pca_ext = sorted((span_x, span_y, span_z))
+                    cp_max = float(np.max(np.abs(cp_rel))) if len(cp_rel) > 0 else 0.0
+                    cp_s = (cp_rel / cp_max) if (np.isfinite(cp_max) and cp_max > 1e6) else cp_rel
+                    cov_cp = (cp_s.T @ cp_s) / max(1, len(cp_s) - 1)
+                    if np.all(np.isfinite(cov_cp)):
+                        try:
+                            _, evecs_cp = np.linalg.eigh(cov_cp)
+                            proj_cp = cp_rel @ evecs_cp
+                            pca_ext = sorted(float(proj_cp[:, ax].max() - proj_cp[:, ax].min()) for ax in range(3))
+                        except np.linalg.LinAlgError:
+                            pass
                 e_min, _e_mid, e_max = pca_ext
                 is_odango_bun = (
                     has_hair_base

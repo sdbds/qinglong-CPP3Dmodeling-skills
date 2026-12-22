@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 636" width="1080" height="636" role="img" aria-labelledby="title desc">
   <title id="title">Avatar production workflow</title>
-  <desc id="desc">Approve the brief and eight views. Check the bare face before making hair. Stop and correct mismatches until the current model passes. Build hair and body, materials, rig, expressions, then validate motion and deliver. Protect approved work during revisions.</desc>
+  <desc id="desc">Approve the brief and eight views. Estimate reference normals before modeling. Check the bare face before making hair. Stop and correct mismatches until the current model passes. Build hair and body, materials, rig, expressions, then validate motion and deliver. Protect approved work during revisions.</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
       <path d="M0 0 6 3 0 6Z" fill="#147565"/>
@@ -38,7 +38,7 @@
     <rect class="node" width="300" height="124" rx="8"/>
     <text class="num" x="20" y="31">02</text>
     <text class="name" x="20" y="67">Approve eight views</text>
-    <text class="note" x="20" y="98">Four head and four body</text>
+    <text class="note" x="20" y="98">2.5 · Estimate normals</text>
   </g>
   <g transform="translate(744 88)">
     <rect fill="#dcf5ef" stroke="#147565" stroke-width="2" width="300" height="124" rx="8"/>

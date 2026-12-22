@@ -367,7 +367,7 @@ def _audit_eye_gaze_blink_clearance(world_prims, eye_bone_pos, fwd_dir=None):
         else:
             continue
 
-        if r_ball < 0.004:
+        if not (math.isfinite(r_ball) and r_ball >= 0.004):
             continue
         checked_sides.append(s)
         any_full_sphere = any_full_sphere or is_full_sphere
@@ -505,7 +505,7 @@ def audit_eye_clearance(world_prims, vrm1, vrm0, human_bones_dict, world_mats):
         bobj = human_bones_dict.get(bname)
         if isinstance(bobj, dict):
             ni = bobj.get("node")
-            if is_int(ni) and 0 <= ni < len(world_mats):
+            if is_int(ni) and 0 <= ni < len(world_mats) and np.all(np.isfinite(world_mats[ni][:3, 3])):
                 eye_bone_pos[bname] = world_mats[ni][:3, 3].copy()
     if not eye_bone_pos and isinstance(vrm0, dict):
         hb0_raw = (vrm0.get("humanoid") or {}).get("humanBones") if isinstance(vrm0.get("humanoid"), dict) else None
@@ -513,7 +513,7 @@ def audit_eye_clearance(world_prims, vrm1, vrm0, human_bones_dict, world_mats):
             for entry0 in hb0_raw:
                 if isinstance(entry0, dict) and entry0.get("bone") in ("leftEye", "rightEye"):
                     ni0 = entry0.get("node")
-                    if is_int(ni0) and 0 <= ni0 < len(world_mats):
+                    if is_int(ni0) and 0 <= ni0 < len(world_mats) and np.all(np.isfinite(world_mats[ni0][:3, 3])):
                         eye_bone_pos[entry0["bone"]] = world_mats[ni0][:3, 3].copy()
     if isinstance(vrm1, dict):
         eye_fwd_dir = np.array([0.0, 0.0, 1.0], dtype=np.float64)
