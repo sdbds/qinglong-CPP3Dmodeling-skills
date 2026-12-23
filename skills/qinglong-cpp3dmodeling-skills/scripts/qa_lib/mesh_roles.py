@@ -142,6 +142,20 @@ _FACE_SUBPART_EXCLUDE_TOKENS = {
     "lash", "lashes", "eyelash", "eyelashes", "eyeshadow", "eyeshadows", "eyeliner", "eyeliners",
 }
 
+_FACE_JAW_DECAL_EXCLUDE_TOKENS = {
+    "blush", "decal", "decals", "sticker", "stickers",
+}
+
+_FACE_JAW_EAR_LIP_TOKENS = {
+    "ear", "ears", "lip", "lips",
+}
+
+_FACE_JAW_PRIMARY_SKIN_TOKENS = {
+    "face", "head", "skin",
+}
+
+_FACE_JAW_SUBPART_EXCLUDE_TOKENS = _FACE_JAW_EAR_LIP_TOKENS | _FACE_JAW_DECAL_EXCLUDE_TOKENS
+
 _HEAD_NON_FACE_PAIR_TOKENS = {
     "dress", "phone", "phones", "set", "gear", "piece", "wrap", "scarf", "band", "wear",
 }
@@ -385,6 +399,19 @@ def is_facial_skin_mesh_name(name):
     if not (tokens & {"face", "head"}):
         return False
     return True
+
+
+def is_face_jaw_subpart_only(mesh_name, mat_name=""):
+    """Return True if mesh/material designates an isolated ear, lip, or blush decal sub-primitive."""
+    m_toks = set(tokenize_name(mesh_name or ""))
+    t_toks = set(tokenize_name(mat_name or ""))
+    if (m_toks | t_toks) & _FACE_JAW_DECAL_EXCLUDE_TOKENS:
+        return True
+    if (m_toks & _FACE_JAW_EAR_LIP_TOKENS) and not (m_toks & _FACE_JAW_PRIMARY_SKIN_TOKENS):
+        return True
+    if (t_toks & _FACE_JAW_EAR_LIP_TOKENS) and not (t_toks & _FACE_JAW_PRIMARY_SKIN_TOKENS):
+        return True
+    return False
 
 
 def is_body_mesh_name(name, has_humanoid_skin=False):

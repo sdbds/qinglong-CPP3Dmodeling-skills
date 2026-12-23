@@ -1,5 +1,5 @@
 import { bindLanguage, language, t } from './i18n.mjs';
-import { createViewer } from './renderer.mjs';
+import { createViewer, sanitizePngFilename, triggerPngDownload } from './renderer.mjs';
 import { buildQA } from './qa_reader.mjs';
 import { $, all, el, button, icon, init, press, notify, hint } from './ui.mjs';
 import { createPanel, closeDrawer } from './panel.mjs';
@@ -99,6 +99,13 @@ async function readJSON(url) {
   return r.json();
 }
 
+function pauseCompareSpin() {
+  if (mode === 'compare' && controls.spin) {
+    controls.spin = false;
+    viewer?.setSpin(false);
+    press($('#spin'), false);
+  }
+}
 function requestUpdate() {
   clearTimeout(timer);
   if(busy){queued=true;return}
@@ -150,6 +157,7 @@ async function poll() {
         onChange:camera=>{if(mode==='compare') secondary?.setCamera(camera)},
         onError:e=>notify(e.message),
         onRender:()=>{if(mode==='compare' && compareMode==='diff') scheduleDiff()},
+        onUserOrbit:pauseCompareSpin,
       });
       metadata=await viewer.load(target.url);
       cachedModel=target.url;
@@ -272,6 +280,58 @@ for(const b of all('[data-shot]')) b.onclick=()=>{
   controls.shot=b.dataset.shot;
   viewer.frame(controls.shot);
   updateTools();
+};
+$('#snapPng').onclick=()=>{
+  if(!viewer || !info) return;
+  const stem=sanitizePngFilename(model?.name || catalog?.project || 'avatar').replace(/\.png$/i,'');
+  if(mode==='compare' && secondary && $('#canvasB').style.visibility!=='hidden') {
+    if(compareMode==='diff') {
+      if(diffRaf || !$('#canvasDiff').width) renderDiff();
+      const out=$('#canvasDiff');
+      if(out.width>0 && out.height>0) {
+        triggerPngDownload(out.toDataURL('image/png'), `${stem}-diff.png`);
+        return;
+      }
+    } else {
+      const a=$('#canvasA'), b=$('#canvasB');
+      if(a.width>0 && a.height>0 && b.width>0 && b.height>0) {
+        const comp=document.createElement('canvas');
+        try {
+          if(compareMode==='wipe') {
+            comp.width=a.width;
+            comp.height=a.height;
+            const ctx=comp.getContext('2d');
+            const splitFrac=Math.max(0.01,Math.min(0.99,(Number($('#divider').value)||50)/100));
+            const splitXA=Math.max(1,Math.min(a.width-1,Math.round(a.width*splitFrac)));
+            const splitXB=Math.max(1,Math.min(b.width-1,Math.round(b.width*splitFrac)));
+            const okB=secondary.captureToContext(ctx,0,0,splitXB,b.height,0,0,splitXA,a.height);
+            const okA=viewer.captureToContext(ctx,splitXA,0,a.width-splitXA,a.height,splitXA,0,a.width-splitXA,a.height);
+            if(okA && okB) {
+              ctx.fillStyle='rgba(255,255,255,0.85)';
+              ctx.fillRect(splitXA-1,0,2,comp.height);
+              triggerPngDownload(comp.toDataURL('image/png'), `${stem}-wipe.png`);
+              return;
+            }
+          } else {
+            comp.width=b.width+a.width;
+            comp.height=Math.max(b.height,a.height);
+            const ctx=comp.getContext('2d');
+            const okB=secondary.captureToContext(ctx,0,0,b.width,b.height,0,0,b.width,b.height);
+            const okA=viewer.captureToContext(ctx,0,0,a.width,a.height,b.width,0,a.width,a.height);
+            if(okA && okB) {
+              ctx.fillStyle='rgba(187,199,203,0.8)';
+              ctx.fillRect(b.width,0,1,comp.height);
+              triggerPngDownload(comp.toDataURL('image/png'), `${stem}-compare.png`);
+              return;
+            }
+          }
+        } finally {
+          comp.width=comp.height=0;
+        }
+      }
+    }
+  }
+  viewer.snapshotPng(`${stem}.png`);
 };
 $('#reset').onclick=()=>{
   Object.assign(controls,{shot:'body',wire:false,bones:false,spin:false,hair:Object.keys(segments),angle:-28});
@@ -405,6 +465,7 @@ async function compare(id) {
       onChange:state=>{ if(mode==='compare') viewer.setCamera(state) },
       onError:e=>notify(e.message),
       onRender:()=>{ if(mode==='compare' && compareMode==='diff') scheduleDiff() },
+      onUserOrbit:()=>{ pauseCompareSpin(); viewer?.markManualOrbit?.(); },
     });
     if(seq!==token) return;
     await secondary.load(chosen.url);

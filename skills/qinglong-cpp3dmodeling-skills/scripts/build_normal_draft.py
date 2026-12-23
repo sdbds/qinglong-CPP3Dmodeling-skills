@@ -1,5 +1,6 @@
-"""Fit an editable reference shell to the Stage 2.5 orthographic normals, before Stage 3."""
+"""Fit an editable head reference shell to the Stage 2.5 orthographic normals, before Stage 3."""
 import argparse
+import inspect
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,10 +8,15 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage as ndi, sparse
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import cg, spsolve
 
 import prepare_reference_normals as priors
+from qa_lib.cv.ortho import ortho_depth
 from qa_lib.reports import diagnostic, report_outputs
+
+_CG_PARAMS = inspect.signature(cg).parameters
+_CG_TOL_KW = "rtol" if "rtol" in _CG_PARAMS else "tol"
+_CG_KWARGS = {_CG_TOL_KW: 1e-6, **({"atol": 1e-9} if "atol" in _CG_PARAMS else {})}
 
 
 OUT = Path("build/normal_draft")
@@ -30,17 +36,13 @@ def runs(row):
     return transitions.reshape(-1, 2)
 
 
-def sections(horizontal, profile, body):
-    """Round the intersection of registered silhouettes. Preserve separate leg intervals."""
+def sections(horizontal, profile):
+    """Round the intersection of registered silhouettes."""
     nx, ny, nz = horizontal.shape[1], len(horizontal), profile.shape[1]
     volume = np.zeros((nx, ny, nz), dtype=bool)
     x, z = np.arange(nx), np.arange(nz)
-    widths = horizontal.sum(axis=1)
-    torso = np.percentile(widths[widths > 0], 75)
-    # At a T-pose arm the side view sees the hand, not the sleeve cross section.
-    # Use the vertical extent of the sleeve rather than extruding the whole chest.
-    upper = ny - 1 - horizontal[::-1].argmax(axis=0)
-    lower = horizontal.argmax(axis=0)
+    if not horizontal.any() or not profile.any():
+        raise ValueError("Empty silhouette support")
     for j in np.flatnonzero(horizontal.any(axis=1) & profile.any(axis=1)):
         depth = runs(profile[j])
         lo, hi = max(depth, key=lambda span: span[1] - span[0])
@@ -53,14 +55,9 @@ def sections(horizontal, profile, body):
             half = (end - start) / 2
             u = (xx - (start + half - .5)) / half
             rz = radius * np.sqrt(1 - u*u)
-            if body and end - start > 1.55 * torso:
-                lateral = np.abs(xx - nx // 2) / torso
-                sleeve = np.sqrt((upper[xx] + .5 - j) * (j + .5 - lower[xx]))
-                blend = np.clip((lateral - .25) / .35, 0, 1)
-                rz = (1 - blend) * rz + blend * np.minimum(sleeve, radius)
             volume[start:end, j, :] = np.abs(z - center) < rz[:, None]
     # Broad support prevents narrow changes in the side silhouette becoming a shelf
-    # across an entire cheek or chest when only a single outer shell is available.
+    # across an entire cheek when only a single outer shell is available.
     return ndi.gaussian_filter(volume.astype(np.float32), (1, 2.5, 1)) > .5
 
 
@@ -167,12 +164,35 @@ def vertex_normals(points, faces):
     return unit(normals)
 
 
-def visibility(uv, depth):
+def visibility(uv, depth, faces=None):
     # One z-buffer for all layers; covered surfaces must not inherit the occluder's normals.
-    ij = np.rint(uv - uv.min(axis=0)).astype(int)
-    buffer = np.full(ij.max(axis=0) + 1, -np.inf)
-    np.maximum.at(buffer, tuple(ij.T), depth)
-    return depth >= ndi.maximum_filter(buffer, size=3)[tuple(ij.T)] - 2.5
+    if faces is None or not len(faces):
+        ij = np.rint(uv - uv.min(axis=0)).astype(int)
+        buffer = np.full(ij.max(axis=0) + 1, -np.inf)
+        np.maximum.at(buffer, tuple(ij.T), depth)
+        return depth >= ndi.maximum_filter(buffer, size=3)[tuple(ij.T)] - 1.15
+    origin = uv.min(axis=0)
+    xy = (uv - origin) * 2 + 1
+    ij = np.rint(xy).astype(int)
+    shape = tuple((ij.max(axis=0) + 2)[::-1])
+    pts = np.column_stack([xy, depth])
+    tris = pts[faces[:, [0, 1, 2, 0, 2, 3]].reshape(-1, 3)]
+    buffer = ortho_depth(tris, shape)
+    quads_uv = uv[faces]
+    quads_z = depth[faces]
+    samples_uv = np.vstack([
+        uv,
+        quads_uv.mean(axis=1),
+        *(0.5 * (quads_uv[:, k] + quads_uv[:, (k + 1) % 4]) for k in range(4)),
+    ])
+    samples_z = np.concatenate([
+        depth,
+        quads_z.mean(axis=1),
+        *(0.5 * (quads_z[:, k] + quads_z[:, (k + 1) % 4]) for k in range(4)),
+    ])
+    sij = np.rint((samples_uv - origin) * 2 + 1).astype(int)
+    np.maximum.at(buffer, (sij[:, 1], sij[:, 0]), samples_z)
+    return depth >= buffer[ij[:, 1], ij[:, 0]] - 1.15
 
 
 def integrate(points, faces, graph, target, strength):
@@ -189,8 +209,21 @@ def integrate(points, faces, graph, target, strength):
     np.add.at(rhs, a, -delta)
     # A position term fixes the otherwise unknown integration constant and limits drift.
     diagonal = np.asarray(graph.sum(axis=1)).ravel() + .003 + (1 - strength) * .16
-    step = spsolve((sparse.diags(diagonal) - graph).tocsc(), rhs)
-    return points + step
+    mat = (sparse.diags(diagonal) - graph).tocsr()
+    precond = sparse.diags(1.0 / diagonal)
+    cols = []
+    fallback = None
+    for col in range(rhs.shape[1]):
+        sol, info = cg(mat, rhs[:, col], M=precond, **_CG_KWARGS)
+        sol = np.atleast_1d(sol)
+        if info != 0 or not np.isfinite(sol).all():
+            if fallback is None:
+                fallback = mat.tocsc()
+            sol = np.atleast_1d(spsolve(fallback, rhs[:, col]))
+        if not np.isfinite(sol).all():
+            raise ValueError("Non-finite fit")
+        cols.append(sol)
+    return points + np.column_stack(cols)
 
 
 def sculpt(points, faces, maps, step, top, scale):
@@ -207,7 +240,7 @@ def sculpt(points, faces, maps, step, top, scale):
         image = maps[side]
         rotation = np.array([right, (0, 1, 0), eye])
         camera = world @ rotation.T
-        visible = visibility(camera[:, :2] / step, camera[:, 2] / step)
+        visible = visibility(camera[:, :2] / step, camera[:, 2] / step, faces)
         coords = [top - camera[:, 1] * scale, image.shape[1] / 2 + camera[:, 0] * scale]
         sample = np.column_stack([ndi.map_coordinates(ch, coords, order=1)
                                   for ch in image.transpose(2, 0, 1)])
@@ -230,16 +263,27 @@ def sculpt(points, faces, maps, step, top, scale):
     return world, fitted * step, stats
 
 
-def build_part(maps, part, config, resolution):
-    height, hh = config["standing_height_m"], config["head_height_crown_to_chin_m"]
-    body = part == "body"
-    span = height if body else hh
-    top = config[part + "_top_px"]
-    bottom = config["body_sole_px" if body else "head_chin_px"]
-    if not (0 < hh < height and np.isfinite(height) and 0 <= top < bottom <= maps["front"].shape[0]):
+def registration(config, part="head", image_height=0):
+    """Return height, head span (meters), floor ordinate (pixels) and pixels per meter."""
+    if part != "head":
+        raise ValueError(f"Unsupported part: {part}")
+    hh = config["head_height_crown_to_chin_m"]
+    if not (np.isfinite(hh) and hh > 0):
         raise ValueError("Invalid heights or reference registration")
-    scale = (bottom - top) / span
-    step = span / resolution
+    raw_height = config.get("standing_height_m")
+    height = max(hh * 4.0, 1.5) if raw_height is None else raw_height
+    top = config["head_top_px"]
+    bottom = config["head_chin_px"]
+    if not (0 < hh < height and np.isfinite(height) and 0 <= top < bottom <= image_height):
+        raise ValueError("Invalid heights or reference registration")
+    scale = (bottom - top) / hh
+    return height, hh, top + height * scale, scale
+
+
+def build_part(maps, part, config, resolution):
+    h_img = maps["front"].shape[0]
+    _, hh, pixel_zero, scale = registration(config, part, h_img)
+    step = hh / resolution
     masks = {view: image.any(axis=2) for view, image in maps.items()}
     if len({m.shape for m in masks.values()}) != 1 or not all(m.any() for m in masks.values()):
         raise ValueError(f"{part}: expected four registered, same-size foregrounds")
@@ -249,10 +293,22 @@ def build_part(maps, part, config, resolution):
         return int(np.ceil(radius / (step * scale))) + 3
 
     nx, nz = extent(("front", "back")), extent(("left", "right"))
-    pixel_zero = top + height * scale
-    low = 0 if body else height - (maps["front"].shape[0] - top) / scale
-    # Stop just above the chin to include the neck, not another full head.
-    high = height - .91 * hh if body else height
+    layers = (config.get("layers") or {}).get("head")
+    row_min = float(min(int(np.flatnonzero(m.any(axis=1))[0]) for m in masks.values()))
+    row_max = float(max(int(np.flatnonzero(m.any(axis=1))[-1]) + 1 for m in masks.values()))
+    if layers:
+        poly_ys = [float(pt[1]) for layer in layers for key in ("front", "left", "opening")
+                   for pt in (layer.get(key) or ()) if len(pt) >= 2]
+        if not all(np.isfinite(poly_ys)):
+            raise ValueError("Non-finite layer contour coordinates")
+        if poly_ys:
+            row_min = min(row_min, min(poly_ys))
+            row_max = max(row_max, max(poly_ys) + 1.0)
+    margin_px = 3.0 * step * scale
+    top_px = float(np.clip(row_min - margin_px, 0.0, float(h_img)))
+    bot_px = float(np.clip(row_max + margin_px, top_px, float(h_img)))
+    low = (pixel_zero - bot_px) / scale
+    high = (pixel_zero - top_px) / scale
     ny = int(np.ceil((high - low) / step)) + 1
     if ny < 3 or (2*nx + 1) * ny * (2*nz + 1) > 64000000:
         raise ValueError("Unreasonable grid; check reference scale or reduce resolution")
@@ -265,7 +321,6 @@ def build_part(maps, part, config, resolution):
         uv = np.broadcast_arrays((pixel_zero - y * scale)[:, None], u)
         return ndi.map_coordinates(mask.astype(float), uv, order=1)
 
-    layers = config.get("layers", {}).get(part)
     groups, points, faces = [], [], []
     offset = 0
     for layer in layers or [{"name": part.title()}]:
@@ -282,10 +337,11 @@ def build_part(maps, part, config, resolution):
         else:
             front = ndi.gaussian_filter(.65 * support("front", nx) + .35 * support("back", nx), .8) > .5
             side = ndi.gaussian_filter(.5 * support("left", nz) + .5 * support("right", nz), .8) > .45
-            volume = sections(front, side, body)
-        box = ndi.find_objects(volume.astype(np.uint8), max_label=1)[0]
-        if not box:
+            volume = sections(front, side)
+        boxes = ndi.find_objects(volume.astype(np.uint8), max_label=1)
+        if not boxes or not boxes[0]:
             raise ValueError(f"Empty projection for {layer['name']}")
+        box = boxes[0]
         begin = np.array([s.start for s in box])
         try:
             p, q = quad_shell(np.pad(volume[box], 2))
@@ -300,34 +356,44 @@ def build_part(maps, part, config, resolution):
     return seed, fitted, groups, stats
 
 
+def _write_obj_group(file, name, vertices, quads):
+    file.write(f"o {name}\n")
+    v_arr = np.ascontiguousarray(vertices, dtype=np.float64)
+    for i in range(0, len(v_arr), 4096):
+        chunk = v_arr[i:i + 4096]
+        file.write(("v %.8f %.8f %.8f\n" * len(chunk)) % tuple(chunk.reshape(-1).tolist()))
+    f_arr = np.ascontiguousarray(quads, dtype=np.int64)
+    for i in range(0, len(f_arr), 4096):
+        chunk = f_arr[i:i + 4096]
+        file.write(("f %d %d %d %d\n" * len(chunk)) % tuple(chunk.reshape(-1).tolist()))
+
+
 def run(args, temp):
     inputs = priors.reference_inputs(args.source, args.views_dir)
     evidence = priors.check(args, inputs)
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     paths = priors.artifacts(priors.OUT)
-    stats = {}
+    maps = {s: priors.read_normals(paths[f"head_{s}"]) for s in CAMERAS}
+    p0, p1, groups, head_stats = build_part(maps, "head", config, args.head_res)
+    stats = {"head": head_stats}
     seen = set()
     offset = 1
     with (temp / "seed.obj").open("w", encoding="ascii") as seed, (temp / "sculpt.obj").open("w", encoding="ascii") as fitted:
-        for part, resolution in (("head", args.head_res), ("body", args.body_res)):
-            maps = {s: priors.read_normals(paths[f"{part}_{s}"]) for s in CAMERAS}
-            p0, p1, groups, stats[part] = build_part(maps, part, config, resolution)
-            start = 0
-            for name, count, faces in groups:
-                if not name.isascii() or not name.isidentifier() or name in seen:
-                    raise ValueError("Use unique ASCII mesh names")
-                seen.add(name)
-                for file, vertices in ((seed, p0), (fitted, p1)):
-                    file.write(f"o {name}\n")
-                    np.savetxt(file, vertices[start:start+count], fmt="v %.8f %.8f %.8f")
-                    np.savetxt(file, faces + offset, fmt="f %d %d %d %d")
-                start += count
-                offset += count
-            print(part, stats[part])
+        start = 0
+        for name, count, faces in groups:
+            if not name.isascii() or not name.isidentifier() or name in seen:
+                raise ValueError("Use unique ASCII mesh names")
+            seen.add(name)
+            quads = faces + offset
+            _write_obj_group(seed, name, p0[start:start + count], quads)
+            _write_obj_group(fitted, name, p1[start:start + count], quads)
+            start += count
+            offset += count
+        print("head", stats["head"])
     if priors.check(args, inputs) != evidence or config != json.loads(args.config.read_text(encoding="utf-8-sig")):
         raise ValueError("Reference changed while fitting")
     for name in ("seed.obj", "sculpt.obj"):
-        (temp / name).replace(OUT / name)
+        priors.replace_file(temp / name, OUT / name)
     return {"status": "REVIEW", "parts": stats, "registration": config,
             "reference_sha256": evidence["output_sha256"],
             "obj_sha256": {name: priors.sha(OUT / name) for name in ("seed.obj", "sculpt.obj")}}
@@ -340,18 +406,21 @@ def main():
     parser.add_argument("--views-dir", type=Path, default=Path("views"))
     parser.add_argument("--config", type=Path, default=Path("config/normal_draft.json"))
     parser.add_argument("--head-res", type=int, default=160)
-    parser.add_argument("--body-res", type=int, default=384)
+    parser.add_argument("--body-res", type=int, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if not (32 <= args.head_res <= 320 and 64 <= args.body_res <= 768):
-        parser.error("Expected --head-res 32..320 and --body-res 64..768")
-    if OUT.resolve() != Path.cwd().resolve() / OUT:
+    if not (32 <= args.head_res <= 320):
+        parser.error("Expected --head-res 32..320")
+    inputs = priors.reference_inputs(args.source, args.views_dir)
+    files = [*inputs.values(), args.config]
+    root = OUT.resolve()
+    if root != Path.cwd().resolve() / OUT or any(p.resolve().is_relative_to(root) for p in files):
         parser.error("Use a local draft directory, not a linked output")
     OUT.mkdir(parents=True, exist_ok=True)
     try:
-        with report_outputs(OUT / "draft_report.json", inputs=(args.source, args.config)) as publish:
+        with report_outputs(OUT / "draft_report.json", inputs=files) as publish:
             with TemporaryDirectory(dir=OUT) as temp:
                 publish(run(args, Path(temp)))
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as exc:
         parser.error(diagnostic(exc))
 
 

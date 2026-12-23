@@ -2,7 +2,9 @@
 import argparse
 import hashlib
 import json
+import struct
 import sys
+import zlib
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -46,15 +48,21 @@ def plate(photo, target, model=None, report=None):
         (1/k,0,x-CX/k,0,1/k,y-CY/k),resample=Image.Resampling.BILINEAR)
     src=Image.new('RGB',(SIZE,SIZE),'white')
     src.paste(base,mask=base.getchannel('A'))
-    def mark(panel,face,color):
+    def mark(panel,face,color,show_occluded=True):
         d=ImageDraw.Draw(panel)
         for side in SIDES:
             eye=face[side]
+            if eye is None:
+                if show_occluded:
+                    text(d,(35 if side=='viewer_left' else CX+20,104),side.upper()+': OCCLUDED',REF)
+                continue
             stroke(panel,eye['mask'],color)
             d.line([tuple(p) for p in eye['lash']],color,3)
             for px,py in eye['lash']:
                 d.ellipse((px-5,py-5,px+5,py+5),color,'white',1)
         for name in BANDS:
+            if face.get(name) is None or name not in target.get('rows', {}):
+                continue
             a,b=face[name]
             row=target['rows'][name]
             d.line((a,row,b,row),color,2)
@@ -67,12 +75,13 @@ def plate(photo, target, model=None, report=None):
     ren=Image.new('RGB',(SIZE,SIZE),'#fafafa')
     ren.paste('#ffe1dd',(0,0,SIZE,SIZE),Image.fromarray(model['skin']))
     for side in SIDES:
-        ren.paste('white',(0,0,SIZE,SIZE),Image.fromarray(model[side]['mask']))
+        if model.get(side) is not None:
+            ren.paste('white',(0,0,SIZE,SIZE),Image.fromarray(model[side]['mask']))
     ren.paste('#252231',(0,0,SIZE,SIZE),Image.fromarray(model['ink']))
     mark(ren,model,MODEL)
     both=Image.new('RGB',(SIZE,SIZE),'white')
     mark(both,target,REF)
-    mark(both,model,MODEL)
+    mark(both,model,MODEL,show_occluded=False)
     out=Image.new('RGB',(1920,842),'white')
     d=ImageDraw.Draw(out)
     for i,(label,frame,color) in enumerate([('REFERENCE',src,REF),('BARE HEAD / FRONT',ren,MODEL),
@@ -82,10 +91,16 @@ def plate(photo, target, model=None, report=None):
     text(d,(14,573),'STAGE 3A: '+report['status']+'    |    model - reference, degrees    |    down toward temple = positive',size=23)
     for i,side in enumerate(SIDES):
         e=report['eyes'][side]
+        if e.get('status')=='OCCLUDED':
+            text(d,(14,627+i*48),side.upper()+'   Occluded reference. No eye correction; request a clear view.',REF)
+            continue
         line='  '.join(f'{name}: {e[name+"_deg"]:+.1f}' for name in ('upper','lower','axis','lash'))
         text(d,(14,627+i*48),side.upper()+'   '+line)
         text(d,(930,627+i*48),f'IoU {e["locked_iou"]:.3f}  centered {e["centered_iou"]:.3f}   correct (out,down): {e["correct_out_px"]:+.1f}, {e["correct_down_px"]:+.1f} px')
-    text(d,(14,730),'Width change:   '+'    '.join(f'{name} {v:+.1%}' for name,v in report['width_delta'].items()))
+    if report['width_delta']:
+        text(d,(14,730),'Width change:   '+'    '.join(f'{name} {v:+.1%}' for name,v in report['width_delta'].items()))
+    else:
+        text(d,(14,730),'Width change:   OCCLUDED',REF)
     text(d,(14,775),'Reference',REF)
     text(d,(180,775),'Model',MODEL)
     text(d,(310,775),'Centered IoU is diagnostic only: translation, no rotation or resizing.')
@@ -94,12 +109,10 @@ def plate(photo, target, model=None, report=None):
 
 def run(args):
     out=args.out_dir
-    out.mkdir(parents=True,exist_ok=True)
     report_file=out/'face_priors_report.json'
     targets=out/'face_targets.json'
     try:
-        files={'reference':args.reference,'anchors':args.anchors,'anatomy':args.anatomy}
-        signature={key:sha(f) for key,f in files.items()}
+        out.mkdir(parents=True,exist_ok=True)
         anchors_doc=json.loads(args.anchors.read_text('utf-8-sig'))
         views=anchors_doc.get('views') if isinstance(anchors_doc,dict) else None
         front=None
@@ -111,27 +124,43 @@ def run(args):
         if front is None:
             raise ValueError('face_anchors.json missing views.head_front (or views.front)')
         anatomy=json.loads(args.anatomy.read_text('utf-8-sig'))
-        hh=float(anatomy['head_height_crown_to_chin_m'])
+        if not isinstance(anatomy,dict):
+            raise ValueError('anatomy.json root must be an object')
+        raw_hh=anatomy['head_height_crown_to_chin_m']
+        if isinstance(raw_hh,bool) or not isinstance(raw_hh,(int,float)):
+            raise ValueError('Expected a positive crown-to-chin height in meters')
+        hh=float(raw_hh)
         if not np.isfinite(hh) or hh<=0:
             raise ValueError('Expected a positive crown-to-chin height in meters')
+        signature={
+            'reference':sha(args.reference),
+            'anchors':sha(args.anchors),
+            'head_height_crown_to_chin_m':round(hh,6),
+        }
         with Image.open(args.reference) as im:
             photo=im.convert('RGBA')
         target=make_target(front,photo.size)
         if args.prepare:
             goals={'inputs':signature,'mm_per_px':hh*1000/SPAN,'occlusions':target['occlusions']}
             for side in SIDES:
+                if side in target['occlusions']:
+                    goals[side]={'status':'OCCLUDED'}
+                    continue
                 m=measure_eye(target[side])
                 goals[side]=dict(m,width_mm=m['width']*goals['mm_per_px'],height_mm=m['height']*goals['mm_per_px'],
                     above_chin_mm=(CY-m['center'][1])*goals['mm_per_px'],
                     from_midline_mm=abs(CX-m['center'][0])*goals['mm_per_px'])
             for key in BANDS:
-                goals[key+'_width_mm']=float(np.ptp(target[key]))*goals['mm_per_px']
+                if target.get(key) is not None:
+                    goals[key+'_width_mm']=float(np.ptp(target[key]))*goals['mm_per_px']
             plate(photo,target).save(out/'face_targets.png')
             save(targets,goals)
             result=dict(status='REVIEW',phase='reference',inputs=signature,failures=[],
-                        warnings=['Reference only. Inspect contours and check the bare GLB before hair.'])
+                        warnings=['Reference only. Inspect contours and check the bare GLB before hair.'] +
+                                 ['Occluded: '+k for k in target['occlusions']])
         else:
-            if json.loads(targets.read_text('utf-8-sig'))['inputs']!=signature:
+            targets_doc=json.loads(targets.read_text('utf-8-sig'))
+            if not isinstance(targets_doc,dict) or targets_doc.get('inputs')!=signature:
                 raise ValueError('Source or calibration changed: review and prepare the priors again')
             chin=float(anatomy['head_params_mm']['chinY'])
             digest=sha(args.model)
@@ -142,9 +171,15 @@ def run(args):
             result.update(phase='bare_head',inputs=signature,metrics={'file':args.model.name,'sha256':digest},
                           frame={'span_px':SPAN,'chin':[CX,CY],'head_height_m':hh})
             plate(photo,target,model,result).save(out/'face_prior_overlay.png')
-    except (OSError,ValueError,KeyError,IndexError,TypeError,AttributeError,OverflowError) as exc:
+    except (
+        OSError,ValueError,KeyError,IndexError,TypeError,AttributeError,OverflowError,
+        zlib.error,EOFError,struct.error,SyntaxError,Image.DecompressionBombError,
+    ) as exc:
         result=dict(status='ERROR',phase='input',failures=[diagnostic(exc)],warnings=[])
-    save(report_file,result)
+    try:
+        save(report_file,result)
+    except OSError:
+        pass
     print('Stage 3A:',result['status'],report_path(report_file))
     for msg in result['failures']+result['warnings']:
         print(msg)

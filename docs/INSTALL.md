@@ -180,9 +180,9 @@ npm.cmd install --prefix "$avatar\tools" --ignore-scripts
 
 把已获授权的设定图放到 `input/`。让 Codex 按 [SKILL.md](../skills/qinglong-cpp3dmodeling-skills/SKILL.md) 完成参考视图、配置和角色专用的 `src/main.cpp`、`src/bake.cpp`（CUDA 模式为 `src/bake.cu`）。这两个入口不是通用模板，缺少时不要直接编译。参考视图确认后，由 Skill 在制作头发前自动执行轮廓准备与裸脸检查。预览端不需要同步到角色目录。
 
-## Stage 2.5：建模前提取法线
+## Stage 2.5：建模前提取头部参考法线（可选，默认关闭，仅头部）
 
-八视图验收后、Stage 3A 开始前，在角色工作区用原画和八张无标注的单图准备相机空间法线。默认使用微软 DAViD Base 本地推理，需另行准备 ONNX Runtime 和约 428 MiB 的权重，可在 CPU 上运行。也可导入已配准的法线图，无需安装推理依赖。基础安装和预览器不自动下载模型。详见[准备命令与输入要求](../skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md)。
+因本地法线推理需额外下载约 428 MiB 的权重，**该步骤默认关闭**（常规流程在八视图验收后直接进入 Stage 3A 裸脸轮廓准备与检查）。仅当用户显式要求开启法线辅助时，在八视图验收后、Stage 3A 开始前，仅用原画和**四张无标注头部单图** `views/head_{front,left,right,back}.png`（共 5 张图，不对全身 `body_*` 视图做推理）准备相机空间法线：可使用微软 DAViD Base 本地 CPU 推理（需准备 ONNX Runtime 和约 428 MiB 权重），也可通过 `--normals-dir` 导入已配准的 5 张法线图（无需安装推理依赖）。基础安装和预览器不自动下载模型。详见[准备命令与输入要求](../skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md)。
 
 ## 构建与测试
 

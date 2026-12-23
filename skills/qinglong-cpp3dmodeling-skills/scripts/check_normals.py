@@ -1,7 +1,8 @@
-"""Advisory Stage 3 comparison of registered camera-space normals, in degrees."""
+"""Advisory Stage 3 comparison of registered head camera-space normals, in degrees."""
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +14,8 @@ from qa_lib.cv.silhouette_core import _portrait_landmarks, crop_to_vertical_boun
 from qa_lib.reports import diagnostic, report_outputs, report_path
 
 
-VIEWS = tuple(f"{part}_{side}" for side in ("front", "left", "right", "back") for part in ("head", "body"))
-INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError)
+VIEWS = ("head_front", "head_left", "head_right", "head_back")
+INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError)
 REF_ONLY, CLAY_ONLY = (32, 203, 190), (214, 96, 218)
 STOPS = [0, 15, 30, 60, 90, 180]
 COLORS = [(22, 48, 100), (65, 138, 226), (255, 226, 120), (255, 121, 56), (215, 46, 36), (102, 12, 20)]
@@ -36,10 +37,14 @@ def compare_pair(ref, clay, name, landmarks=None, head_mm=None):
         cx, cy, crown, chin_x, chin_y, span_mm = landmarks
         head_px = (cy - crown) * rf.shape[0]
         if head_px >= 10 and ry <= cy * rf.shape[0] <= bottom:
+            if not (span_mm and span_mm > 0 and math.isfinite(span_mm)):
+                raise ValueError("Invalid calibrated portrait span")
             rx, ry = cx * rf.shape[1], cy * rf.shape[0]
             mx, my = chin_x * w, chin_y * h
             scale = head_mm / head_px * h / span_mm
             registration = "chin"
+    if not (scale > 0 and math.isfinite(scale)):
+        raise ValueError("Invalid registration scale")
 
     # Zero outside the support before filtering. Re-normalize interpolated vectors, not RGB.
     transform = (ry, scale, rx + (w * .5 - mx) / scale, h, w)
@@ -100,7 +105,7 @@ def normal_image(vectors):
 def review_sheet(results, panels):
     tile, gap, header = 256, 20, 86
     width = 6 * tile + 3 * gap
-    sheet = Image.new("RGB", (width, header + 4 * (tile + 44) + gap), "#f6f8fa")
+    sheet = Image.new("RGB", (width, header + 2 * (tile + 44) + gap), "#f6f8fa")
     draw = ImageDraw.Draw(sheet)
     font, bold = ImageFont.load_default(size=17), ImageFont.load_default(size=22)
     draw.text((gap, 12), "Stage 3   /   Surface normals", fill="#142b38", font=bold)
@@ -156,8 +161,31 @@ def measure(args, out, results, panels):
             results[name] = stats
         except INPUT_ERRORS as exc:
             results[name] = {"status": "UNAVAILABLE", "reason": diagnostic(exc)}
-    return {"model_sha256": evidence["modelSha256"], "clay_sha256": evidence["views"],
+    return {"model_sha256": evidence["modelSha256"], "clay_sha256": {k: evidence["views"][k] for k in VIEWS if k in evidence["views"]},
             "reference_sha256": reference["output_sha256"]}
+
+
+def _validate_output_dir(out, files):
+    cwd = Path.cwd().resolve()
+    if out.is_absolute():
+        lex_cwd = Path(os.path.abspath(Path.cwd()))
+        lex_out = Path(os.path.abspath(out))
+        if lex_out.is_relative_to(lex_cwd):
+            rel = lex_out.relative_to(lex_cwd)
+        elif lex_out.is_relative_to(cwd):
+            rel = lex_out.relative_to(cwd)
+        else:
+            return False
+    else:
+        if ".." in out.parts:
+            return False
+        rel = out
+    root = out.resolve()
+    if root != cwd / rel:
+        return False
+    if any((out / sub).resolve() != root / sub for sub in ("angles", "heatmaps")):
+        return False
+    return not any(p.resolve().is_relative_to(root) for p in files)
 
 
 def main():
@@ -172,8 +200,14 @@ def main():
     if args.head_height_m is not None and not (0 < args.head_height_m < math.inf):
         parser.error("--head-height-m must be finite and positive")
     out = args.renders_dir / "normal_comparison"
+    inputs = priors.reference_inputs(args.source, args.views_dir)
+    files = [*inputs.values(), *priors.artifacts(priors.OUT).values(), args.model,
+             args.renders_dir / "verify_report.json",
+             *(args.renders_dir / "normals" / f"{name}.png" for name in VIEWS)]
+    if not _validate_output_dir(out, files):
+        parser.error("Use an unlinked workspace output directory distinct from inputs")
     results, panels = {}, {}
-    with report_outputs(out / "normal_comparison.json", inputs=(args.source, args.model)) as publish:
+    with report_outputs(out / "normal_comparison.json", inputs=files) as publish:
         for folder in ("angles", "heatmaps"):
             (out / folder).mkdir(parents=True, exist_ok=True)
         report = {"advisory": True, "views": results, "angle_png": {"degrees_per_unit": .01, "invalid": 65535}}
@@ -187,7 +221,7 @@ def main():
         report["measured_views"] = len(panels)
         review_sheet(results, panels).save(out / "normal_comparison.png")
         publish(report)
-    print(f"Stage 3 normals: {report['status']} ({len(panels)}/8, advisory) {report_path(out)}")
+    print(f"Stage 3 normals: {report['status']} ({len(panels)}/4, advisory) {report_path(out)}")
     for name, stats in results.items():
         if name in panels:
             print(f"  {name}: mean {stats['mean_deg']} deg, P95 {stats['p95_deg']} deg, coverage {stats['coverage']:.1%}")

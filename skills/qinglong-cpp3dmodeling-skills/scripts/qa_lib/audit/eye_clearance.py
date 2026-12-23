@@ -49,12 +49,15 @@ def _ray_tris_max_t(origin, dirs, v0, e1, e2, chunk=128, precomp=None):
     return out
 
 
-def _rot_yaw_pitch(yaw_deg, pitch_deg):
+def _rot_yaw_pitch(yaw_deg, pitch_deg, frame=None):
     cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
     cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
     ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
     rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
-    return ry @ rx
+    r_local = ry @ rx
+    if frame is None:
+        return r_local
+    return frame @ r_local @ frame.T
 
 
 def _orthonormal_frame(fwd_dir):
@@ -284,8 +287,9 @@ def _audit_eye_gaze_blink_clearance(world_prims, eye_bone_pos, fwd_dir=None):
                 if is_ball:
                     eye_pts[s].append(pos[np.unique(sub)])
 
+    frame_mat = np.column_stack([right_vec, up_vec, fwd_vec])
     gaze_poses = [(yaw, pitch) for yaw in (-30.0, -15.0, 0.0, 15.0, 30.0) for pitch in (-20.0, 0.0, 20.0)]
-    gaze_mats = [(_yaw, _pitch, _rot_yaw_pitch(_yaw, _pitch)) for _yaw, _pitch in gaze_poses]
+    gaze_mats = [(_yaw, _pitch, _rot_yaw_pitch(_yaw, _pitch, frame=frame_mat)) for _yaw, _pitch in gaze_poses]
 
     min_shadow_mm = worst_shadow_pose = None
     min_lid_mm = worst_lid_pose = None
@@ -355,15 +359,8 @@ def _audit_eye_gaze_blink_clearance(world_prims, eye_bone_pos, fwd_dir=None):
                 if fit is not None:
                     c_fit, r_fit, rms = fit
                     if r_eq <= r_fit <= 2.6 * r_eq and rms < 0.025 * r_fit:
-                        max_depth = 1.35 * r_eq
-                        apex_f = float(np.max(f_proj))
-                        fit_depth = apex_f - float(c_fit @ fwd_vec)
-                        if fit_depth > max_depth:
-                            pivot = c_fit + fwd_vec * (fit_depth - max_depth)
-                            r_ball = max_depth
-                        else:
-                            pivot = c_fit
-                            r_ball = r_fit
+                        pivot = c_fit
+                        r_ball = r_fit
         else:
             continue
 
@@ -471,7 +468,7 @@ def _audit_eye_gaze_blink_clearance(world_prims, eye_bone_pos, fwd_dir=None):
                 sub_delta = delta[u_verts]
                 if len(sub_delta) == 0 or float(np.max(np.abs(sub_delta))) < 1e-7:
                     continue
-                for w_val in (0.5, 1.0):
+                for w_val in (0.25, 0.5, 0.75, 1.0):
                     bpos = sub_pos + w_val * sub_delta
                     d_b, r_b = _orbital_sample_pts(bpos, sub_idx, pivot, r_ball, r_max_eye, fwd_dir=fwd_vec, is_full_sphere=is_full_sphere)
                     if d_b is not None:
@@ -483,7 +480,7 @@ def _audit_eye_gaze_blink_clearance(world_prims, eye_bone_pos, fwd_dir=None):
                                 clr_mm = float(np.min(r_b[hit_m] - t_hit[hit_m])) * 1000.0
                                 if min_blink_mm is None or clr_mm < min_blink_mm:
                                     min_blink_mm = clr_mm
-                                    worst_blink_label = f"{s}:{bk}@{w_val:.1f}(yaw={yaw:+.0f},pitch={pitch:+.0f})"
+                                    worst_blink_label = f"{s}:{bk}@{w_val:.2f}(yaw={yaw:+.0f},pitch={pitch:+.0f})"
 
     return {
         "checked_sides": checked_sides,

@@ -108,10 +108,10 @@ $skill = Join-Path $HOME '.agents\skills\qinglong-cpp3dmodeling-skills'
 | --- | --- |
 | 1 · 캐릭터 설정 | 원화에서 주요 특징과 좌우 비대칭, 색상, 신체 비율을 정리합니다. |
 | 2 · 참조 이미지 | 머리와 전신을 각각 앞뒤와 좌우에서 보고 정렬 상태를 확인한 뒤 승인합니다. |
-| 2.5 · 참조 법선 | 원화와 승인된 8장의 이미지에서 [카메라 공간 법선](skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md)을 직접 추정하고 모델링 전에 얼굴의 굴곡, 머리카락과 옷 주름을 확인합니다. |
-| 3 · 초벌 모델 | [8방향의 법선에 맞춰 정점을 조정](skills/qinglong-cpp3dmodeling-skills/references/normal-draft.md)한 뒤 세부 형태를 다듬습니다. 제작용 토폴로지와는 별개입니다. |
+| 2.5 · 머리 참조 법선 (선택, 기본 꺼짐) | 명시적으로 활성화한 경우에만 원화와 승인된 머리 뷰 4장에서 [카메라 공간 법선](skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md)을 추정합니다(총 5장; 약 428 MiB 로컬 ONNX 또는 법선 맵 필요, 기본값은 건너뜀). |
+| 3 · 머리 초벌 모델 (선택) | Stage 2.5 활성화 시 [머리 법선으로 초벌 모델을 만들거나](skills/qinglong-cpp3dmodeling-skills/references/normal-draft.md) [기존 머리 사각형 메시를 조정](skills/qinglong-cpp3dmodeling-skills/references/normal-fit.md)합니다. |
 | 3A · 얼굴 우선 | 에이전트가 원화의 윤곽을 추출하고 턱과 중심선을 고정해 머리카락이 없는 실제 얼굴 모델을 검사합니다. 양쪽 눈의 모양, 눈꺼풀, 속눈썹 끝과 볼 및 턱의 너비를 확인합니다. 현재 모델이 **PASS** 일 때만 머리카락을 만듭니다. |
-| 3B · 조형 | 머리카락을 층별로 만들고 몸과 의상을 구성합니다. 채색 전 모델, 와이어프레임, 외곽선과 간격을 살펴봅니다. 픽셀별 법선 각도 차이는 진단용이며 통과 여부에 영향을 주지 않습니다. |
+| 3B · 조형 | 머리카락을 층별로 만들고 몸과 의상을 구성합니다. 채색 전 모델, 와이어프레임, 외곽선과 간격을 살펴봅니다. 머리 4방향 뷰의 픽셀별 법선 각도 차이는 진단용이며 통과 여부에 영향을 주지 않습니다. |
 | 4 · 재질 | 모델을 조립하고 UV와 의상 세부 요소를 검사해 MToon 버전과 PBR 버전을 만듭니다. |
 | 5–6 · 리깅과 표정 | 휴머노이드 골격, 스키닝, 스프링 본을 검사한 뒤 표정과 시선을 확인합니다. |
 | 7 · 납품 | 동작과 메타데이터를 검증해 검사를 통과한 VRM 1.0, GLB, PNG 텍스처를 내보냅니다. |

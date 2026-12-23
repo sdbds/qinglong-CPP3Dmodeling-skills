@@ -47,10 +47,11 @@ export function createPanel(openQA, player) {
     }
     const film=el('section','film');
     const strip=el('div','strip');
-    const pictures=version.images.filter(f=>!f.ref && !f.path.includes('/masks/'));
+    const isMask=f=>/(?:^|[\\/])masks[\\/]/.test(String(f.path || ''));
+    const pictures=version.images.filter(f=>!f.ref && !isMask(f));
     const seen=new Set();
     for (const [key,label] of [['head_front',t('正面')],['head_left',t('左侧')],['head_back',t('背面')],['body_front',t('全身')],['body_left',t('侧身')]]) {
-      const img=pictures.find(f=>f.name===key+'.png') || version.images.find(f=>f.name===key+'.png');
+      const img=pictures.find(f=>f.name===key+'.png') || version.images.find(f=>f.name===key+'.png' && !isMask(f));
       if(!img || seen.has(img.url)) continue;
       seen.add(img.url);
       const pic=new Image();
@@ -113,9 +114,10 @@ export function createPanel(openQA, player) {
     $('#right').scrollTop=0;
   }
   function pick() {
+    if (!data?.items?.length) return;
     player.pause();
     filter='all';
-    if(data.items.length) showDialog(t('选择检查项目'),checks());
+    showDialog(t('选择检查项目'),checks());
   }
   function render(v,q,rs,state,item) {
     version=v; data=q; reports=rs; quality=state;

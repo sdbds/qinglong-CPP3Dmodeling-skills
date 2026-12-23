@@ -3,19 +3,20 @@
  * Headless Multi-Stage Visual & Deformation Verifier (Three.js + @pixiv/three-vrm + Playwright)
  *
  * Modes (comma-separated or "all" in a single browser/model session):
- *   clay          Stage 3: Neutral grey clay + clean quad-edge wireframe turnaround (front, side, back, 3/4)
+ *   clay          Stage 3: Neutral grey clay + clean quad-edge wireframe turnaround + high-angle oblique face sheet (stage3_oblique_face.png)
  *   ortho         Stage 3-7: Clean camera-lit 8-view orthographic renders (head_*, body_*) + semantic face/hair masks (masks/head_*)
  *                            for check_silhouette.py, check_face_likeness.py, and check_body_likeness.py
- *                 With clay on GLB: matching camera-space normals in normals/ for advisory Stage 3 comparison.
+ *                 With clay on GLB: matching camera-space head normals in normals/head_*.png for advisory Stage 3 comparison.
  *   hair_segments Stage 3B/4: 4-segment hair isolation sheet (stage3_hair_segments.png: Front/Side/Back/Top/All x 4 views)
  *                            + individual 1024px ortho renders (hair_segments/{front,side,back,top}/head_*.png)
  *   strip         Stage 3/5: Hide garments/gloves/shoes/socks to inspect bare body, 5 fingers, and feet
  *   stage4      Stage 4: Orthographic turnaround + Perspective FoV 38 turnaround (incl. high/low/closeups)
+ *                        + High-Angle Oblique Face Sheet (stage4_oblique_face.png)
  *                        + Dynamic 3-Light Rotation Sheet (front-key, side-key, back-rim)
  *                        + Zoomed 6-Tile Garment Detail Close-Up Plate (stage4_garment_closeups.png)
  *   rig         Stage 5: Live skinned deformation stress sheet (A-pose, overhead+elbow, seated 90 deg,
  *                        twist, head turn, finger fist, hip-sway SpringBone tests, posed bare-body strip)
- *   expressions Stage 6: 26-key / 36-expression (44-tile) contact sheet (front, +/-45 deg; 0.5 & 1.0 weight;
+ *   expressions Stage 6: 26-key / 36-expression (46-tile) contact sheet (front, +/-45 deg; 0.25/0.5/0.75/1.0 blink & 0.5/1.0 weight;
  *                        lookUp/Down/Left/Right gaze; happy+blink, happy+lookLeft & surprised+aa override checks; pixel-delta audit)
  *   motion      Stage 7: VRMA playback (@pixiv/three-vrm-animation) or built-in procedural walk loop
  *   all         Run all applicable modes (skips VRM-only rig/expressions/motion with warning on non-VRM GLB)
@@ -742,30 +743,57 @@ async function main() {
         const leftHandPos = getElevatedBoneWorld('leftHand');
         const leftMidDistPos = getElevatedBoneWorld('leftMiddleDistal') || getElevatedBoneWorld('leftMiddleProximal');
 
+        const origMats = new Map();
+        const origVis = new Map();
+        const hostMeshes = [];
+        rootObj.traverse(obj => {
+          if (!obj.isMesh || obj.userData?._helperWire) return;
+          hostMeshes.push(obj);
+          origMats.set(obj, obj.material);
+          origVis.set(obj, obj.visible);
+        });
+
+        const normTokens = s => (s || '').replace(/matcap/gi, m => m[0] + 'atcap').replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+        const isGenericMeshName = s => !s || /^(?:mesh|geo|prim|primitive|part|sub|submesh|node|obj|outline)(?:[_\-]?\d+)?$/i.test(normTokens(s));
+
         // Estimate anatomical head height excluding tall hats, bunny ears, halos, and hair spikes
         // so Stage 6 expression tiles never zoom 2.5x too far out and false-fail dead-expression checks.
         const pureFaceMeshBox = new THREE.Box3();
         const nonHairBox = new THREE.Box3();
         const nonFaceHeightRe = /(?:^|[^a-z])(hairs?|hair_?inner|hair_?tails?|bangs|fringe|ahoge|pony_?tails?|twin_?tails?|pig_?tails?|side_?tails?|braids?|side_?burns?|cheek_?locks?|side_?locks?|fore_?locks?|odangos?|curls?|canopy|strands?|wisps?|cards?|flyaways?|(?:cat|neko|bunny|fox|kitsune|wolf)_?ears?_(?:peaks?|tufts?)|hats?|berets?|helmets?|hoods?|(?<!(?:knee|shoulder|elbow|toe|heel|shoe|boot|hub|end|joint)_)caps?|crowns?|tiaras?|veils?|head_?bands?|hair_?bands?|head_?wear|head_?dress(?:es)?|head_?scar(?:f|ves)|head_?wraps?|head_?gear|head_?pieces?|head_?phones?|head_?sets?|head_?ribbons?|head_?bows?|head_?ornaments?|face_?masks?|glasses|goggles|eye_?wear|eye_?patch(?:es)?|hair_?pins?|hair_?clips?|tie_?cuffs?|bonnets?|beanies?|turbans?|visors?|horns?|antlers?|halos?|(?:animal|kemono|kemonomimi|bunny|rabbit|cat|neko|fox|kitsune|wolf|dog|inu|bear|mouse|sheep|goat|deer|elf|demon|lop|floppy|droop)_?ears?)(?:[^a-z]|$)/i;
         const bodyGarmentMeshRe = /(?:^|[^a-z])(?:body|base_?body|torso|waist|hips?|pelvis|chest|arms?|fore_?arms?|hands?|legs?|thighs?|calves|feet|foot|toes?|(?<!head_)dress(?:es)?|shirts?|over_?shirts?|under_?shirts?|blouses?|sleeves?|jackets?|coats?|blazers?|cardigans?|tunics?|vests?|sweaters?|hoodies?|skirts?|mini_?skirts?|over_?skirts?|pants|trousers?|shorts|(?<!(?:foot|chin|jaw|lip|eye|neck|palm|sole|ear)_)bottoms?|outer_?wear|under_?wear|garments?|cloth(?:ing|es)?|outfit|costume|(?<!head_)scarf|(?<!head_)scarves|shawls?|capes?|cloaks?|ponchos?|sash(?:es)?|belts?|corsets?|aprons?|kimonos?|hakamas?|obis?|bodice|bikini|lingerie|robes?|suits?|body_?suits?|swim_?suits?|uniforms?|stockings?|tights|socks?|leggings?|leg_?warmers?|arm_?warmers?|shoes?|boots?|loafers?|sneakers?|sandals?|heels?|slippers?|clogs?|foot_?wear|gloves?|mittens?|armor|armour|pauldrons?|bracers?|harness(?:es)?)(?:[^a-z]|$)/i;
-        const bareTopGarmentRe = /^(?:top|tops|tank_?top|crop_?top|tube_?top|halter_?top|bikini_?top|shirt_?top|top_?wear)(?:_\d+)?$/i;
+        const bareTopGarmentRe = /^(?:(?:mat|material|mtl)_)?(?:top|tops|tank_?top|crop_?top|tube_?top|halter_?top|bikini_?top|shirt_?top|top_?wear)(?:_\d+)?$/i;
+        const isPureFaceToken = s =>
+          (s.includes('face') || (s.includes('head') && !s.includes('band') && !s.includes('phone') && !s.includes('set') && !s.includes('wear') && !s.includes('dress') && !s.includes('scarf') && !/(?:^|[^a-z])(?:head_?wraps?|head_?gear|head_?pieces?)(?:[^a-z]|$)/i.test(s))) &&
+          !nonFaceHeightRe.test(s);
+        const isBodyGarmentToken = s => bodyGarmentMeshRe.test(s) || bareTopGarmentRe.test(s);
         let hasBodyMesh = false;
-        rootObj.traverse(obj => {
-          if (!obj.isMesh || outlineMeshes.has(obj) || obj.userData?._helperWire) return;
-          const lowN = (obj.name || '').replace(/matcap/gi, m => m[0] + 'atcap').replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
-          if (obj.visible !== false && (bodyGarmentMeshRe.test(lowN) || bareTopGarmentRe.test(lowN))) {
+        for (const obj of hostMeshes) {
+          if (outlineMeshes.has(obj) || obj.visible === false) continue;
+          const lowN = normTokens(obj.name);
+          const genericMesh = isGenericMeshName(obj.name);
+          const matTokens = genericMesh
+            ? (Array.isArray(origMats.get(obj)) ? origMats.get(obj) : [origMats.get(obj)])
+                .filter(m => m && !m.isOutline)
+                .map(m => normTokens(m.name))
+                .filter(Boolean)
+            : [];
+          if (isBodyGarmentToken(lowN) || (genericMesh && matTokens.some(isBodyGarmentToken))) {
             hasBodyMesh = true;
           }
-          if (obj.visible !== false && !nonFaceHeightRe.test(lowN)) {
+          const isNonFaceHeight = nonFaceHeightRe.test(lowN) || (genericMesh && matTokens.length > 0 && matTokens.every(mn => nonFaceHeightRe.test(mn)));
+          if (!isNonFaceHeight) {
             nonHairBox.expandByObject(obj);
           }
-          if (
-            (lowN.includes('face') || (lowN.includes('head') && !lowN.includes('band') && !lowN.includes('phone') && !lowN.includes('set') && !lowN.includes('wear') && !lowN.includes('dress') && !lowN.includes('scarf') && !/(?:^|[^a-z])(?:head_?wraps?|head_?gear|head_?pieces?)(?:[^a-z]|$)/i.test(lowN))) &&
-            !nonFaceHeightRe.test(lowN)
-          ) {
+          const isPureFace = isPureFaceToken(lowN) || (
+            genericMesh &&
+            matTokens.some(isPureFaceToken) &&
+            !matTokens.some(mn => isBodyGarmentToken(mn) || nonFaceHeightRe.test(mn))
+          );
+          if (isPureFace) {
             pureFaceMeshBox.expandByObject(obj);
           }
-        });
+        }
         const pureFaceH = !pureFaceMeshBox.isEmpty() ? (pureFaceMeshBox.max.y - pureFaceMeshBox.min.y) : 0;
         const nonHairH = !nonHairBox.isEmpty() ? (nonHairBox.max.y - nonHairBox.min.y) : 0;
         const hasBodyBone = ['hips', 'spine', 'chest', 'leftUpperLeg', 'rightUpperLeg', 'leftFoot', 'rightFoot']
@@ -796,7 +824,7 @@ async function main() {
               (leftEyePos.z + rightEyePos.z) * 0.5 + zPadFace * 0.85
             );
           }
-          if (!pureFaceMeshBox.isEmpty()) {
+          if (!pureFaceMeshBox.isEmpty() && pureFaceH >= Math.min(0.10, size.y * 0.12)) {
             const fc = pureFaceMeshBox.getCenter(new THREE.Vector3());
             return new THREE.Vector3(fc.x, fc.y, pureFaceMeshBox.max.z - pureFaceH * 0.15);
           }
@@ -835,8 +863,6 @@ async function main() {
         const shoeDist = Math.max(Math.min(0.32, size.y * 0.36), size.y * 0.36);
         const handDist = Math.max(Math.min(0.20, size.y * 0.21), size.y * 0.21);
 
-        const origMats = new Map();
-        const origVis = new Map();
         const quadWires = [];
         const wireOverlays = [];
         const wireMat = new THREE.LineBasicMaterial({ color: 0x182c38, transparent: true, opacity: 0.62 });
@@ -857,14 +883,6 @@ async function main() {
           polygonOffset: true,
           polygonOffsetFactor: -1,
           polygonOffsetUnits: -1,
-        });
-
-        const hostMeshes = [];
-        rootObj.traverse(obj => {
-          if (!obj.isMesh || obj.userData?._helperWire) return;
-          hostMeshes.push(obj);
-          origMats.set(obj, obj.material);
-          origVis.set(obj, obj.visible);
         });
 
         for (const obj of hostMeshes) {
@@ -935,7 +953,9 @@ async function main() {
         }
 
         const mixedOutlineInvisible = new THREE.MeshBasicMaterial({ visible: false });
+        let outlineHidden = false;
         function setOutlineHidden(hidden) {
+          outlineHidden = Boolean(hidden);
           for (const o of outlineMeshes) {
             o.visible = hidden ? false : (origVis.get(o) ?? true);
           }
@@ -968,8 +988,6 @@ async function main() {
           for (const w of wireOverlays) w.wire.visible = Boolean(enable && wireframe);
         }
 
-        const normTokens = s => (s || '').replace(/matcap/gi, m => m[0] + 'atcap').replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
-        const isGenericMeshName = s => !s || /^(?:mesh|geo|prim|primitive|part|sub|submesh|node|obj|outline)(?:[_\-]?\d+)?$/.test(s);
         const stripOutlineMarkers = s =>
           normTokens(s)
             .replace(/(?:^|[^a-z0-9])(?:mtoon_?outline|inverted_?hull|outline_?hull|ink_?hull|outline|contour)(?:[_\-]?\d+)?(?=$|[^a-z0-9])/gi, ' ')
@@ -1669,6 +1687,15 @@ async function main() {
           }
         }
 
+        const OBLIQUE_FACE_ANGLES = [
+          { yaw: 0, pitch: 35 },
+          { yaw: 45, pitch: 35 },
+          { yaw: -45, pitch: 35 },
+          { yaw: 30, pitch: 45 },
+          { yaw: -45, pitch: 45 },
+          { yaw: 60, pitch: 35 },
+        ];
+
         try {
         for (const mode of modesToRun) {
           if (mode === 'ortho') {
@@ -1744,7 +1771,7 @@ async function main() {
             let invisibleMat = null;
             const isHeadMeshOrMat = o => {
               const on = normTokens(o.name);
-              if (headRe.test(on) || objHairSegMap.has(o)) return true;
+              if (headRe.test(on) || objHairSegMap.has(o) || isEyeOverlayObj(o)) return true;
               if (!isGenericMeshName(on)) return false;
               const mats = (Array.isArray(origMats.get(o)) ? origMats.get(o) : [origMats.get(o)]).filter(m => m && !m.isOutline);
               return mats.some(m => headRe.test(normTokens(m.name)));
@@ -1752,7 +1779,17 @@ async function main() {
             const nonHeadMeshes = hostMeshes.filter(o => (origVis.get(o) ?? true) && !isHeadMeshOrMat(o));
             const setHeadOnly = on => {
               if (headOnlyPortrait && headBoxValid) {
-                for (const o of nonHeadMeshes) o.visible = !on;
+                for (const o of nonHeadMeshes) {
+                  if (on) {
+                    o.visible = false;
+                  } else if ((outlineHidden || !hasAnyBaseTex) && outlineMeshes.has(o)) {
+                    o.visible = false;
+                  } else if (!hasAnyBaseTex && (isEyeOverlayObj(o) || hiddenEyeOverlays.includes(o))) {
+                    o.visible = false;
+                  } else {
+                    o.visible = origVis.get(o) ?? true;
+                  }
+                }
               }
             };
 
@@ -1832,8 +1869,10 @@ async function main() {
               const normalViews = [];
               function renderOrtho(tiles, name) {
                 outputs[name] = renderGrid(tiles, 1024, 1024, name);
-                // Capture the exact projection used for this tile, including adaptive portrait crops.
-                if (!vrm && modesToRun.includes('clay')) normalViews.push([name, _rgOrthoCam.clone()]);
+                // Capture the exact projection used for head_* tiles, including adaptive portrait crops.
+                if (!vrm && modesToRun.includes('clay') && name.startsWith('head_')) {
+                  normalViews.push([name, _rgOrthoCam.clone()]);
+                }
               }
               setHeadOnly(true);
               for (const v of headViews) {
@@ -2114,6 +2153,7 @@ async function main() {
                   obj.material = origMat;
                   obj.visible = origVis.get(obj) ?? true;
                 }
+                outlineHidden = false;
               } finally {
                 for (const m of clayTintMats.values()) { try { m.dispose(); } catch {} }
                 clayTintMats.clear();
@@ -2351,6 +2391,7 @@ async function main() {
                   obj.material = origMat;
                   obj.visible = origVis.get(obj) ?? true;
                 }
+                outlineHidden = false;
               } finally {
                 for (const m of segClayMats.values()) { try { m.dispose(); } catch {} }
                 segClayMats.clear();
@@ -2383,6 +2424,17 @@ async function main() {
             tiles.cols = 4;
             try {
               outputs['stage3_clay_wireframe.png'] = renderGrid(tiles, 640, 820, 'stage3_clay_wireframe.png', { freezeShadowMap: true });
+              setClayMode(true, false);
+              const obliqueClayTiles = OBLIQUE_FACE_ANGLES.map(a => ({
+                yaw: a.yaw,
+                pitch: a.pitch,
+                ortho: false,
+                skipUpdate: true,
+                target: [faceTarget.x, faceTarget.y, faceTarget.z],
+                dist: faceDist,
+              }));
+              obliqueClayTiles.cols = 3;
+              outputs['stage3_oblique_face.png'] = renderGrid(obliqueClayTiles, 520, 560, 'stage3_oblique_face.png', { freezeShadowMap: true });
             } finally {
               setClayMode(false);
             }
@@ -2423,6 +2475,16 @@ async function main() {
             ];
             perspTiles.cols = 4;
             outputs['stage4_perspective_angles.png'] = renderGrid(perspTiles, 600, 780, 'stage4_perspective_angles.png', { freezeShadowMap: true });
+
+            const obliqueStage4Tiles = OBLIQUE_FACE_ANGLES.map(a => ({
+              yaw: a.yaw,
+              pitch: a.pitch,
+              skipUpdate: true,
+              target: [faceTarget.x, faceTarget.y, faceTarget.z],
+              dist: faceDist,
+            }));
+            obliqueStage4Tiles.cols = 3;
+            outputs['stage4_oblique_face.png'] = renderGrid(obliqueStage4Tiles, 520, 560, 'stage4_oblique_face.png', { freezeShadowMap: true });
 
             const lightTiles = [
               { yaw: 25, pitch: 4, setup: () => setLightingPreset('front') },
@@ -2734,7 +2796,9 @@ async function main() {
 
             const exprSpecs = [
               { label: 'neutral', yaw: 0, kind: 'neutral', apply: () => {} },
+              { label: 'blink@0.25', yaw: 0, kind: 'expr', reqName: 'blink', apply: () => em?.setValue('blink', 0.25) },
               { label: 'blink@0.5', yaw: 0, kind: 'expr', reqName: 'blink', apply: () => em?.setValue('blink', 0.5) },
+              { label: 'blink@0.75', yaw: 0, kind: 'expr', reqName: 'blink', apply: () => em?.setValue('blink', 0.75) },
               { label: 'blink@1.0', yaw: 0, kind: 'expr', reqName: 'blink', apply: () => em?.setValue('blink', 1.0) },
               { label: 'blink@1.0(45)', yaw: 45, kind: 'angled', apply: () => em?.setValue('blink', 1.0) },
               { label: 'blink_smile', yaw: 0, kind: 'expr', reqName: 'blink_smile', apply: () => em?.setValue('blink_smile', 1.0) },
@@ -2868,7 +2932,13 @@ async function main() {
                 let passed = isDefined ? (diff.meanAbsDiff >= 0.005 || diff.changedPixels >= 12) : false;
                 const deltaEntry = { ...diff, defined: isDefined, passed };
                 if (isDefined && spec.kind !== 'override' && !passed) {
-                  if (/^brow_/.test(spec.reqName || '')) {
+                  const weightMatch = spec.label.match(/@([\d.]+)/);
+                  const tileWeight = weightMatch ? Number(weightMatch[1]) : 1.0;
+                  if (spec.reqName && em?.getExpression?.(spec.reqName)?.isBinary === true && tileWeight <= 0.5) {
+                    passed = true;
+                    deltaEntry.passed = true;
+                    deltaEntry.binarySnapZero = true;
+                  } else if (/^brow_/.test(spec.reqName || '') || spec.label === 'blink@0.25') {
                     const maxDisp = getExpressionMaxMorphDisp(spec.reqName);
                     deltaEntry.maxMorphDisp = Number(maxDisp.toFixed(6));
                     if (maxDisp > 1e-4) {
@@ -2876,7 +2946,7 @@ async function main() {
                       deltaEntry.passed = true;
                       deltaEntry.occludedByHair = true;
                       localWarnings.push(
-                        `Expression "${spec.label}" had 0 visible frontal pixel change but non-zero 3D morph displacement (maxDisp=${maxDisp.toFixed(5)} m > 1e-4) — likely occluded by opaque front bangs`
+                        `Expression "${spec.label}" had 0 visible frontal pixel change but non-zero 3D morph displacement (maxDisp=${maxDisp.toFixed(5)} m > 1e-4) — likely occluded by bangs/eyewear or sub-pixel at 25% travel`
                       );
                     }
                   }

@@ -34,7 +34,7 @@ Extend `config/face_anchors.json` at `views.head_front`. Merge this example with
 
 - Use viewer left/right (not the character's anatomy). Trace each visible opening separately, around the inner margin of the lids. Use at least five ordered points, preferably 16–32. Do not trace the iris, white highlight, eyebrow or outer edge of a thick lash.
 - Mark the start of the upper ink line at the nose and the distal end of the lash wing. The lash line is **not** the lid line. At the lower cheek and jaw draw horizontal segments between actual skin edges, excluding hair, ears and clothing.
-- Preserve deliberate asymmetry. If bangs, glasses or a closed eye obscure a required landmark, mark that eye or the face `occluded: true`. Request an unobstructed view or corrected trace. Do not mirror a hidden side, trace the model instead, or silently pass it.
+- Preserve deliberate asymmetry. If bangs, glasses or a closed eye obscure a required landmark, mark that eye or the face `occluded: true`. For a covered eye, `{"occluded": true}` alone is sufficient: the tool emits `OCCLUDED` instead of turning a visible fragment into a false size or displacement target. The clear eye remains measurable, but the model check stays at REVIEW, not PASS. Request an unobstructed view or corrected trace. Do not mirror a hidden side, trace the model instead, or silently pass it.
 - Provide a consistent crown-to-chin span in `config/anatomy.json` as `head_height_crown_to_chin_m`, and the actual head driver datum in millimeters as `head_params_mm.chinY`. Never move the datum to improve scores. The crown is the top of the calibrated head, not an ear or hat.
 
 ## Run from the avatar workspace
@@ -68,5 +68,7 @@ A 1024-square plane uses 640 pixels per calibrated head height. The chin and hor
 | Jaw and lower-cheek width relative error, each | ≤ 8% |
 
 These are project guardrails, not universal anatomy constants. Angles and ratios report model minus reference. The corrective offset instead tells where to move the model (outward, down). The translated IoU diagnoses shape independently of placement and cannot cancel a failed locked comparison. For example +17.8° versus −3.3° is a −21.1° lash error, not an instruction to use +17.8° on every avatar.
+
+Use `face_targets.json`'s `mm_per_px` for a first correction. On a visible eye, convert `correct_out_px` to millimeters for the horizontal center and **subtract** `correct_down_px * mm_per_px / hp.headHeight` from the center height fraction (+Y up). Check the two sides separately. Correct width, height and wing direction in the driver, then re-render. Normal offsets deliberately leave the orbital region alone. If a driver change alters the base, regenerate any normal proposal.
 
 The model check returns 0 only for PASS, 1 for FAIL or unresolved REVIEW and 2 for input errors. Missing evidence must not be read as zero error. Finish the remaining Stage 3 and 4 QA independently.

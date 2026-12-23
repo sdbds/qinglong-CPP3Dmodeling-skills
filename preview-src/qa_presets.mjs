@@ -109,7 +109,7 @@ export function explainIssue(raw) {
 }
 
 export const expressionKeys = [
-  'neutral', 'blink@0.5', 'blink@1.0', 'blink@1.0(45)', 'blink_smile', 'blink_smile_L', 'blink_smile_R',
+  'neutral', 'blink@0.25', 'blink@0.5', 'blink@0.75', 'blink@1.0', 'blink@1.0(45)', 'blink_smile', 'blink_smile_L', 'blink_smile_R',
   'happy@0.5', 'happy@1.0', 'happy@1.0(-45)', 'happy_eye', 'happy_mouth',
   ...['angry', 'sad', 'relaxed', 'surprised'].flatMap(name => [name, name + '_eye', name + '_mouth']),
   'brow_happy', 'brow_angry', 'brow_sad', 'brow_relaxed', 'brow_surprised',
@@ -127,18 +127,22 @@ export function expressionName(key) {
   return key.split('+').map(part => {
     const name = part.replace(/@.*|\(.*|^brow_|_(?:eye|mouth)$/g, '');
     const detail = part.startsWith('brow_') ? t('眉形') : part.endsWith('_eye') ? t('眼部') : part.endsWith('_mouth') ? t('嘴部') : '';
-    const weight = part.includes('@0.5') ? ' 50%' : part.includes('@1.0') ? ' 100%' : '';
+    const weight = part.includes('@0.25') ? ' 25%' : part.includes('@0.5') ? ' 50%' : part.includes('@0.75') ? ' 75%' : part.includes('@1.0') ? ' 100%' : '';
     const angle = part.includes('(') ? t(' 侧视') : '';
     return (t(expressionNames[name]) || name) + detail + weight + angle;
   }).join(' + ');
 }
 
+const obliqueFaceTiles = ['正俯 35°', '左斜俯 35°', '右斜俯 35°', '高左斜俯 45°', '高右斜俯 45°', '宽斜俯 35°'];
+
 // verify_avatar.mjs renderGrid fills each sheet from the top left in this order.
 export const sheets = {
   clay: ['stage3_clay_wireframe.png', 4, ['正面白模', '侧面白模', '背面白模', '斜视白模', '正面线框', '侧面线框', '面部白模', '面部线框']],
+  clayOblique: ['stage3_oblique_face.png', 3, obliqueFaceTiles],
   strip: ['strip_bare_body.png', 4, ['正面体型', '侧面体型', '背面体型', '脚部']],
   ortho: ['stage4_ortho_turnaround.png', 4, ['正面', '侧面', '背面', '另一侧']],
   perspective: ['stage4_perspective_angles.png', 4, ['正面', '斜视', '反向斜视', '背面', '俯视', '仰视', '面部', '鞋履']],
+  oblique: ['stage4_oblique_face.png', 3, obliqueFaceTiles],
   light: ['stage4_dynamic_3light.png', 3, ['正面光', '侧面光', '轮廓光', '面部正面光', '面部侧面光', '面部轮廓光']],
   garment: ['stage4_garment_closeups.png', 3, ['胸前', '腰部', '袖口', '背部', '腿部', '鞋履']],
   rig: ['stage5_rig_stress.png', 4, ['站姿', '抬手与屈肘', '坐姿', '扭腰与转头', '握拳', '坐姿体型', '左右摆动', '前后摆动']],

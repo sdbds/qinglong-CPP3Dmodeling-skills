@@ -78,6 +78,32 @@ class ExportTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, expect, p.stdout + p.stderr)
 
+    def test_normal_patch_changes_only_selected_positions_and_is_transactional(self):
+        self.probe("cage")
+        raw = (self.out / "cage.json").read_text(encoding="utf-8")
+        face, coat, eye = json.loads(raw)["meshes"]
+        def movable(mesh):
+            return next(i for i in range(len(mesh["xyz_mm"])) if i not in mesh["pins"])
+        a, b = movable(face), movable(coat)
+        patch = {"status": "REVIEW", "cage": raw, "offsets_mm": {
+            "Face": [[a, .001, 0, 0]], "Coat": [[b, 0, 0, .05]], "Eye_L": []}}
+        def run(mode, expect=0):
+            (self.out / "patch.json").write_text(json.dumps(patch), encoding="utf-8")
+            self.probe(mode, expect=expect)
+        run("cage-select")
+        updated = json.loads((self.out / "after.json").read_text(encoding="utf-8"))["meshes"]
+        self.assertEqual(updated[0], face)
+        self.assertEqual(updated[2], eye)
+        self.assertEqual(updated[1]["quads"], coat["quads"])
+        self.assertAlmostEqual(updated[1]["xyz_mm"][b][2], coat["xyz_mm"][b][2]+.05)
+        run("cage-stale", 1)
+        for bad in ([[5, .1, 0, 0]], [[b, 3, 0, 0]], [[b, .1, 0, 0]]*2, [[-1, .1, 0, 0]]):
+            patch["offsets_mm"]["Coat"] = bad
+            run("cage-apply", 1)
+        patch["offsets_mm"]["Coat"] = []
+        patch["offsets_mm"]["Eye_L"] = [[0, .01, 0, 0]]
+        run("cage-apply", 1)
+
     def release_example(self, preload=None):
         guide = (ROOT / "references/config-schemas.md").read_text(encoding="utf-8")
         configs = self.out / "config"

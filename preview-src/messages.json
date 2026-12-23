@@ -441,5 +441,15 @@
   "平移叠合": ["平行移動後の重なり","Centered overlap","중심 이동 후 겹침"],
   "限制": ["限度","Limit","한계값"],
   "轮廓被遮挡，请人工核对。": ["輪郭が隠れています。目視で確認してください。","Occluded contour. Manual review required.","윤곽이 가려져 있습니다. 직접 확인해 주세요."],
-  "仅完成原画标注，尚未检查裸脸模型。": ["原画の注釈のみ。素顔モデルは未検査です。","Reference only. The bare model has not been checked yet.","원화 표시만 완료했습니다. 아직 머리카락이 없는 얼굴 모델은 검사하지 않았습니다."]
+  "仅完成原画标注，尚未检查裸脸模型。": ["原画の注釈のみ。素顔モデルは未検査です。","Reference only. The bare model has not been checked yet.","원화 표시만 완료했습니다. 아직 머리카락이 없는 얼굴 모델은 검사하지 않았습니다."],
+  "斜俯": ["斜め俯瞰","Oblique","사선 부감"],
+  "透明截图": ["透過PNG保存","Save transparent PNG","투명 PNG 저장"],
+  "正俯 35°": ["正面俯瞰 35°","Top-front 35°","정면 부감 35°"],
+  "左斜俯 35°": ["左斜め俯瞰 35°","Left oblique 35°","좌측 사선 부감 35°"],
+  "右斜俯 35°": ["右斜め俯瞰 35°","Right oblique 35°","우측 사선 부감 35°"],
+  "高左斜俯 45°": ["高角度左斜め 45°","Steep left oblique 45°","고각 좌측 사선 45°"],
+  "高右斜俯 45°": ["高角度右斜め 45°","Steep right oblique 45°","고각 우측 사선 45°"],
+  "宽斜俯 35°": ["広角斜め俯瞰 35°","Wide oblique 35°","광각 사선 부감 35°"],
+  "从高角度斜俯视角观察未着色面部的脸颊饱满度与发束轮廓。": ["高角度の斜め俯瞰から、素体の頬の丸みと毛束の輪郭を確認します。","Inspect unpainted cheek volume and hair contours from high-angle oblique views.","높은 각도의 사선 부감에서 채색 전 볼의 입체감과 머리카락 윤곽을 확인합니다."],
+  "从高角度斜俯视角观察面部的脸颊弧度、视线与高光位置。": ["高角度の斜め俯瞰から、頬の立体感や視線、ハイライトの位置を確認します。","Inspect cheek curvature, gaze alignment and catchlights from high-angle oblique views.","높은 각도의 사선 부감에서 볼의 곡선과 시선, 하이라이트 위치를 확인합니다."]
 }

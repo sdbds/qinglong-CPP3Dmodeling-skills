@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildQA } from '../qa_reader.mjs';
+import { expressionKeys, expressionName, sheets } from '../qa_presets.mjs';
+import { expressionAt } from '../poses.mjs';
+import { sanitizePngFilename } from '../renderer.mjs';
 
 const file = (path, extra) => ({ path, url: '/asset/' + path, ...extra });
 const report = (name, data) => file(name + '.json', { data });
@@ -102,7 +105,7 @@ test('Stage 3: approved and original view comparisons are not interchangeable', 
 
 for (const [stage, mode, sheet, frames, cols, preset] of [
   [5, 'rig', 'stage5_rig_stress.png', 8, 4, 'rig'],
-  [6, 'expressions', 'stage6_expressions_sheet.png', 44, 7, 'expressions'],
+  [6, 'expressions', 'stage6_expressions_sheet.png', 46, 7, 'expressions'],
   [7, 'motion', 'stage7_motion_sheet.png', 6, 3, 'motion']
 ]) {
   test('Stage ' + stage + ': separate official grid frames from demonstration', () => {
@@ -198,4 +201,49 @@ test('A mesh inventory is not a preservation verdict; label actual topology file
   assert.equal(geometry.status, 'manual');
   assert.match(geometry.summary, /1 个部件/);
   assert.doesNotMatch(geometry.title, /一致性/);
+});
+
+test('Quarter-step blink keys and high-angle oblique face sheets stay aligned with verify_avatar', () => {
+  assert.deepEqual(expressionKeys.slice(0, 6), [
+    'neutral', 'blink@0.25', 'blink@0.5', 'blink@0.75', 'blink@1.0', 'blink@1.0(45)'
+  ]);
+  assert.match(expressionName('blink@0.25'), /25%/);
+  assert.match(expressionName('blink@0.75'), /75%/);
+  assert.equal(sheets.clayOblique[0], 'stage3_oblique_face.png');
+  assert.equal(sheets.clayOblique[1], 3);
+  assert.equal(sheets.clayOblique[2].length, 6);
+  assert.equal(sheets.oblique[0], 'stage4_oblique_face.png');
+  assert.equal(sheets.oblique[1], 3);
+  assert.equal(sheets.oblique[2].length, 6);
+
+  const qa3 = buildQA(version(3, [file('stage3_clay_wireframe.png'), file('stage3_oblique_face.png')]), [
+    report('verify_report', { ok: true, modes: ['clay'], files: ['stage3_clay_wireframe.png', 'stage3_oblique_face.png'] })
+  ]);
+  const clayCrops = item(qa3, 'verify').steps.filter(s => s.crop && s.url.endsWith('stage3_oblique_face.png'));
+  assert.equal(clayCrops.length, 6);
+  assert.deepEqual(clayCrops[5].crop, { cols: 3, rows: 2, index: 5 });
+
+  const qa4 = buildQA(version(4, [file('stage4_oblique_face.png')]), [
+    report('verify_report', { ok: true, modes: ['stage4'], files: ['stage4_oblique_face.png'] })
+  ]);
+  const s4Crops = item(qa4, 'verify').steps.filter(s => s.crop && s.url.endsWith('stage4_oblique_face.png'));
+  assert.equal(s4Crops.length, 6);
+  assert.deepEqual(s4Crops[0].crop, { cols: 3, rows: 2, index: 0 });
+});
+
+test('expressionAt strips trailing angle annotations and sanitizePngFilename blocks Windows device names', () => {
+  const values = {};
+  const mockVrm = {
+    expressionManager: { setValue(k, v) { values[k] = v; } }
+  };
+  expressionAt(mockVrm, 0.5, 'blink@1.0(45)+happy@0.5(-45)+aa(45)', ['blink', 'happy', 'aa']);
+  assert.equal(values.blink, 1);
+  assert.equal(values.happy, 0.5);
+  assert.equal(values.aa, 1);
+
+  assert.equal(sanitizePngFilename('CON'), '_CON.png');
+  assert.equal(sanitizePngFilename('lpt9.vrm'), '_lpt9.png');
+  assert.equal(sanitizePngFilename('aux.test.glb'), '_aux.test.png');
+  assert.equal(sanitizePngFilename('hero . . '), 'hero.png');
+  assert.equal(sanitizePngFilename('   ...   '), 'avatar.png');
 });

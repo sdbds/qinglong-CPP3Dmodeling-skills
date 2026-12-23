@@ -293,6 +293,7 @@ header .connection{flex:none;margin-left:0}
   .project{display:none}
   header nav{gap:5px}
   nav button{padding:0 8px}
+  #cameraTools .seg svg{display:none}
 }
 @media(max-width:1160px){
   .repoURL{display:none}.repoShort{display:inline}
@@ -327,12 +328,19 @@ header .connection{flex:none;margin-left:0}
   .brand h1{font-size:13px}
   header .brand img{width:21px}
   .locale select{font-size:12px}
-  #cameraTools .seg button{padding:0 7px}
+  #cameraTools .seg button{padding:0 6px;font-size:12px}
+}
+@media(max-width:410px){
+  #cameraTools{padding:3px 4px}
+  #cameraTools .seg button{padding:0 5px}
+  #cameraTools>button{width:29px;min-width:29px}
 }
 @media(max-width:365px){
   .brand img,#connection{display:none}
   .brand h1{font-size:12px}
-  #cameraTools .seg button{padding:0 5px;font-size:12px}
+  #cameraTools{max-width:calc(100% - 6px);padding:3px}
+  #cameraTools .seg button{padding:0 4px;font-size:11.5px}
+  #cameraTools>button{width:27px;min-width:27px}
 }
 @media(max-height:510px) and (min-width:751px) {
   header #connection{display:none}

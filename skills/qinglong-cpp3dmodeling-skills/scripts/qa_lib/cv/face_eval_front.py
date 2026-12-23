@@ -241,6 +241,10 @@ def evaluate_front(ref_d, ren_d, head_height_mm, out_diff=None, allow_clay=False
     iris_iou = None
     iris_lab_de = None
     iris_pattern_ncc = None
+    iris_vergence_error = None
+    catchlight_drift_px = None
+    _catchlight_max_ratio = None
+    _catchlight_missing = False
     upper_lash_iou = None
     upper_lash_area_ratio = None
     upper_lash_wing_dy_mm = None
@@ -613,6 +617,238 @@ def evaluate_front(ref_d, ren_d, head_height_mm, out_diff=None, allow_clay=False
                 if pat_nccs:
                     iris_pattern_ncc = round(float(np.mean(pat_nccs)), 4)
 
+                # Anti-Strabismus (Iris_Gaze_Vergence) & Specular Catchlight Alignment (Catchlight_Center_Drift)
+                if not allow_clay:
+                    def _sclera_cond_for_img(img_lab_cur, img_ch_cur, d_sk_cur, sk_L_cur, sk_ch_cur, scl_est_cur):
+                        if sk_L_cur >= 92.0 and sk_ch_cur < 4.0:
+                            bright_white = (img_lab_cur[..., 0] >= min(98.5, sk_L_cur + 1.2)) & (img_ch_cur < 6.0)
+                            distinct_cool = (d_sk_cur > 2.0) & (img_lab_cur[..., 0] >= min(95.0, sk_L_cur - 2.0)) & (img_ch_cur < 8.0)
+                            return bright_white | distinct_cool
+                        non_sk = (d_sk_cur > 4.5) | ((sk_ch_cur >= 7.0) & (img_ch_cur < max(4.0, sk_ch_cur - 3.0)))
+                        if sk_L_cur >= 85.0 and (sk_L_cur >= 87.0 or sk_ch_cur >= 7.0):
+                            thr_s = min(88.0, sk_L_cur - 1.5)
+                            return (img_lab_cur[..., 0] >= thr_s) & (img_ch_cur < 9.0) & non_sk
+                        if sk_L_cur >= 63.0:
+                            thr_s = min(93.0, sk_L_cur + 2.0)
+                            ch_cap = min(13.0, max(9.0, sk_ch_cur - 3.5)) if sk_ch_cur >= 7.0 else 11.0
+                            return (img_lab_cur[..., 0] >= thr_s) & (img_ch_cur < ch_cap) & non_sk
+                        scl_p80_c = float(np.percentile(img_lab_cur[shared_open, 0], 80))
+                        thr_s = min(93.0, max(sk_L_cur + 5.0, min(scl_est_cur, scl_p80_c) - 12.0))
+                        return (img_lab_cur[..., 0] >= thr_s) & (img_ch_cur < 15.0) & non_sk
+
+                    ref_scl_full = _sclera_cond_for_img(ref_lab, ref_ch, d_skin_ref, ref_skin_L, ref_skin_ch, ref_scl_est)
+                    ren_scl_full = _sclera_cond_for_img(ren_lab, ren_ch, d_skin_ren, ren_skin_L, ren_skin_ch, ren_scl_est)
+
+                    ref_ef_eye_all = (d_skin_ref > ef_thr_ref) & shared_eye
+                    ren_ef_eye_all = (d_skin_ren > ef_thr_ren) & shared_eye
+                    ref_lash_thr_g = max(16.0, min(ref_skin_L - 14.0, 56.0)) if ref_skin_L >= 36.0 else max(16.0, min(ref_skin_L - 4.0, 22.0))
+                    ren_lash_thr_g = max(16.0, min(ren_skin_L - 14.0, 56.0)) if ren_skin_L >= 36.0 else max(16.0, min(ren_skin_L - 4.0, 22.0))
+                    ref_iris_eye_dom = ref_ef_eye_all & ref_not_sclera & ((ref_ch > 7.5) | (ref_lab[..., 0] >= ref_lash_thr_g))
+                    ren_iris_eye_dom = ren_ef_eye_all & ren_not_sclera & ((ren_ch > 7.5) | (ren_lab[..., 0] >= ren_lash_thr_g))
+
+                    def _clean_iris_disc(s_ir, eye_dom_cur):
+                        raw_core = largest_component(s_ir)
+                        if not np.any(raw_core):
+                            return s_ir, None
+                        rc_ys, rc_xs = np.where(raw_core)
+                        col_gate = np.zeros((OUT_H, OUT_W), dtype=bool)
+                        col_gate[:, int(rc_xs.min()):int(rc_xs.max()) + 1] = True
+                        s_ext_g = flood_from_seeds((eye_dom_cur & col_gate) | s_ir, np.argwhere(s_ir))
+                        core_c = largest_component(s_ext_g)
+                        if not np.any(core_c):
+                            return s_ir, None
+                        c_ys, c_xs = np.where(core_c)
+                        c_dim = max(8, int(c_ys.max() - c_ys.min() + 1), int(c_xs.max() - c_xs.min() + 1))
+                        pad_c = max(3, int(round(0.30 * c_dim)))
+                        near_box = np.zeros((OUT_H, OUT_W), dtype=bool)
+                        near_box[
+                            max(0, int(c_ys.min()) - pad_c):min(OUT_H, int(c_ys.max()) + pad_c + 1),
+                            max(0, int(rc_xs.min()) - 2):min(OUT_W, int(rc_xs.max()) + 3),
+                        ] = True
+                        s_keep = s_ext_g & near_box
+                        s_filled = _crop_morph(
+                            s_keep,
+                            lambda c: erode1(fill_internal_holes(_dilate_k(c, 1))),
+                            pad=2,
+                        ) | s_keep
+                        f_ys, f_xs = np.where(s_filled)
+                        if len(f_ys) < 15:
+                            return s_keep, None
+                        iy0_d, iy1_d = int(f_ys.min()), int(f_ys.max())
+                        ix0_d, ix1_d = int(f_xs.min()), int(f_xs.max())
+                        ih_d = iy1_d - iy0_d + 1
+                        iw_d = ix1_d - ix0_d + 1
+                        if ih_d < 6 or iw_d < 6:
+                            return s_keep, None
+                        return s_keep, (s_filled, iy0_d, iy1_d, ix0_d, ix1_d, ih_d, iw_d, float(np.mean(f_xs)))
+
+                    def _measure_side_opening_u(disc_info, scl_mask, ef_mask, side_m_cur, img_lab_cur, lash_thr_g, min_ratio=1.04):
+                        s_filled, iy0_d, iy1_d, ix0_d, ix1_d, ih_d, iw_d, cx_ir = disc_info
+                        by0_o = min(iy1_d, iy0_d + int(round(0.22 * ih_d)))
+                        bot_trim = max(1, ih_d // 10) if ih_d >= 10 else 0
+                        by1_o = max(by0_o + 1, min(OUT_H, iy1_d + 1 - bot_trim))
+                        wx0_o = max(0, ix0_d - max(10, int(round(1.8 * iw_d))))
+                        wx1_o = min(OUT_W, ix1_d + max(10, int(round(1.8 * iw_d))) + 1)
+                        if by1_o <= by0_o or wx1_o <= wx0_o + 4:
+                            return None
+                        # Constrain flood strictly inside iris vertical band [iy0_d, iy1_d] so lower-lid gaps never flood onto cheeks
+                        ir_vband = s_filled[iy0_d:iy1_d + 1, wx0_o:wx1_o]
+                        scl_vband = (scl_mask & shared_open & side_m_cur)[iy0_d:iy1_d + 1, wx0_o:wx1_o]
+                        seeds_v = np.argwhere(_dilate_k(ir_vband, 2) & (ir_vband | scl_vband))
+                        conn_v = flood_from_seeds(ir_vband | scl_vband, seeds_v) if len(seeds_v) > 0 else ir_vband
+                        open_m = (ir_vband | conn_v)[(by0_o - iy0_d):(by1_o - iy0_d), :]
+                        ox_rel = np.where(open_m)[1]
+                        ox_min = min(float(ix0_d), float(wx0_o) + float(np.percentile(ox_rel, 2))) if len(ox_rel) >= 8 else float(ix0_d)
+                        ox_max = max(float(ix1_d), float(wx0_o) + float(np.percentile(ox_rel, 98))) if len(ox_rel) >= 8 else float(ix1_d)
+                        if (ox_max - ox_min) < max(8.0, min_ratio * float(iw_d)) and ef_mask is not None:
+                            # Dim-sclera fallback: derive opening from this image's own eye-feature interior span,
+                            # excluding dark eyelash ink and thin upper-outer lash wing tips via vertical thickness inside [iy0_d, iy1_d].
+                            ef_vband = (
+                                (ef_mask & side_m_cur)[iy0_d:iy1_d + 1, wx0_o:wx1_o]
+                                & ((img_lab_cur[iy0_d:iy1_d + 1, wx0_o:wx1_o, 0] >= lash_thr_g) | ir_vband)
+                            )
+                            col_thick = ef_vband.sum(axis=0) >= max(3, int(round(0.30 * ih_d)))
+                            by0_ef = min(iy1_d, iy0_d + int(round(0.32 * ih_d)))
+                            by1_ef = max(by0_ef + 1, by1_o)
+                            ir_ef = s_filled[by0_ef:by1_ef, wx0_o:wx1_o]
+                            cand_ef = ef_vband[(by0_ef - iy0_d):(by1_ef - iy0_d), :] & col_thick[None, :]
+                            seeds_ef = np.argwhere(_dilate_k(ir_ef, 2) & (ir_ef | cand_ef))
+                            conn_ef = flood_from_seeds(ir_ef | cand_ef, seeds_ef) if len(seeds_ef) > 0 else ir_ef
+                            ef_rel = np.where(ir_ef | conn_ef)[1]
+                            if len(ef_rel) >= 8:
+                                cand_min = min(float(ix0_d), float(wx0_o) + float(np.percentile(ef_rel, 3)))
+                                cand_max = max(float(ix1_d), float(wx0_o) + float(np.percentile(ef_rel, 97)))
+                                if (cand_max - cand_min) > (ox_max - ox_min):
+                                    ox_min, ox_max = cand_min, cand_max
+                        if (ox_max - ox_min) < max(8.0, min_ratio * float(iw_d)):
+                            return None
+                        return ox_min, ox_max, cx_ir, float(iw_d)
+
+                    def _detect_side_catchlight(s_clean, disc_info, img_lab_cur, img_ch_cur, scl_mask, side_m_cur, exp_lift_L=0.0):
+                        s_filled, iy0_d, iy1_d, ix0_d, ix1_d, ih_d, iw_d, _ = disc_info
+                        if ih_d < 7 or iw_d < 7:
+                            return None
+                        iris_med_L = float(np.median(img_lab_cur[s_clean, 0]))
+                        base_cl_thr = min(92.5, max(82.0, iris_med_L + 18.0))
+                        cl_L_thr = max(76.0, iris_med_L + 4.5, base_cl_thr - max(0.0, float(exp_lift_L)))
+                        wy0_c = max(0, iy0_d - 4)
+                        wy1_c = min(OUT_H, iy1_d + 5)
+                        wx0_c = max(0, ix0_d - 4)
+                        wx1_c = min(OUT_W, ix1_d + 5)
+                        cx_e = 0.5 * float(ix0_d + ix1_d)
+                        cy_e = 0.5 * float(iy0_d + iy1_d)
+                        rx_e = max(3.0, 0.5 * float(ix1_d - ix0_d) + 1.0)
+                        ry_e = max(3.0, 0.5 * float(iy1_d - iy0_d) + 1.0)
+                        gy_c, gx_c = np.mgrid[wy0_c:wy1_c, wx0_c:wx1_c]
+                        r2_c = ((gx_c - cx_e) / rx_e) ** 2 + ((gy_c - cy_e) / ry_e) ** 2
+                        holes_sub = s_filled[wy0_c:wy1_c, wx0_c:wx1_c]
+                        disc_in = holes_sub | (r2_c <= 1.04)
+                        disc_ext = (r2_c > 1.22) & (~holes_sub)
+                        rx_t = max(2.5, 0.5 * float(ix1_d - ix0_d))
+                        ry_t = max(2.5, 0.5 * float(iy1_d - iy0_d))
+                        r2_t = ((gx_c - cx_e) / rx_t) ** 2 + ((gy_c - cy_e) / ry_t) ** 2
+                        disc_tight = holes_sub | (r2_t <= 0.92)
+                        inner_core = erode1(holes_sub) | (r2_t <= 0.82)
+                        iris_area = max(int(s_clean.sum()), int(holes_sub.sum()), int((r2_c <= 1.0).sum()))
+                        L_sub = img_lab_cur[wy0_c:wy1_c, wx0_c:wx1_c, 0]
+                        ch_sub = img_ch_cur[wy0_c:wy1_c, wx0_c:wx1_c]
+                        dom_sub = (shared_eye & side_m_cur)[wy0_c:wy1_c, wx0_c:wx1_c]
+                        scl_sub = scl_mask[wy0_c:wy1_c, wx0_c:wx1_c]
+                        cand_c = dom_sub & (L_sub > cl_L_thr) & (ch_sub < 18.0)
+                        if not np.any(cand_c):
+                            return None
+                        lbl_c, cnt_c = label_components(cand_c)
+                        keep_cl = np.zeros_like(cand_c)
+                        min_comp_px = max(2, int(0.004 * iris_area))
+                        max_comp_px = max(min_comp_px + 1, int(0.28 * iris_area))
+                        for ci_c in range(1, cnt_c + 1):
+                            cm_c = lbl_c == ci_c
+                            a_c = int(cm_c.sum())
+                            if a_c < min_comp_px:
+                                continue
+                            in_f = float((cm_c & disc_in).sum()) / float(a_c)
+                            ext_f = float((cm_c & disc_ext).sum()) / float(a_c)
+                            if a_c <= max_comp_px and in_f >= 0.65 and ext_f <= 0.15:
+                                keep_cl |= cm_c
+                            elif int((cm_c & inner_core).sum()) >= 1:
+                                # Rim-touching catchlight merged with adjacent white sclera: sever exterior sclera
+                                trimmed_c = cm_c & disc_tight & (~(scl_sub & (~holes_sub) & (r2_t > 0.85)))
+                                if np.any(trimmed_c):
+                                    sub_lbl, sub_cnt = label_components(trimmed_c)
+                                    for sci in range(1, sub_cnt + 1):
+                                        scm = sub_lbl == sci
+                                        sa = int(scm.sum())
+                                        if min_comp_px <= sa <= max_comp_px and int((scm & inner_core).sum()) >= 1:
+                                            keep_cl |= scm
+                        cl_px = int(keep_cl.sum())
+                        frac_cl = float(cl_px) / float(max(1, iris_area))
+                        if cl_px < 2 or frac_cl < 0.005 or frac_cl > 0.25:
+                            return None
+                        cys_k, cxs_k = np.where(keep_cl)
+                        w_cl = np.maximum(1.0, L_sub[keep_cl] - cl_L_thr).astype(np.float64)
+                        w_sum = float(w_cl.sum())
+                        cl_cx = float(wx0_c) + float(np.dot(cxs_k.astype(np.float64), w_cl) / w_sum)
+                        cl_cy = float(wy0_c) + float(np.dot(cys_k.astype(np.float64), w_cl) / w_sum)
+                        u_cl = (cl_cx - cx_e) / max(6.0, float(iw_d))
+                        v_cl = (cl_cy - cy_e) / max(6.0, float(ih_d))
+                        diam_d = 0.5 * (float(iw_d) + float(ih_d))
+                        return u_cl, v_cl, diam_d
+
+                    x_grid_g = np.arange(OUT_W)[None, :]
+                    side_u_pairs = {}
+                    cl_drifts_px = []
+                    cl_drifts_ratio = []
+                    for s_idx_g, s_mask_g in enumerate((x_grid_g < OUT_W // 2, x_grid_g >= OUT_W // 2)):
+                        sr_i = ref_iris & s_mask_g
+                        sm_i = ren_iris & s_mask_g
+                        if int(sr_i.sum()) < 15 or int(sm_i.sum()) < 15:
+                            continue
+                        sr_clean, sr_disc = _clean_iris_disc(sr_i, ref_iris_eye_dom & s_mask_g)
+                        sm_clean, sm_disc = _clean_iris_disc(sm_i, ren_iris_eye_dom & s_mask_g)
+                        if sr_disc is None or sm_disc is None:
+                            continue
+
+                        ref_op = _measure_side_opening_u(sr_disc, ref_scl_full, ref_ef, s_mask_g, ref_lab, ref_lash_thr_g, min_ratio=1.08)
+                        ren_op = _measure_side_opening_u(sm_disc, ren_scl_full, ren_ef, s_mask_g, ren_lab, ren_lash_thr_g, min_ratio=1.04)
+                        if ref_op is not None and ren_op is not None:
+                            rx_min, rx_max, r_cx, r_iw = ref_op
+                            mx_min, mx_max, m_cx, m_iw = ren_op
+                            rw_op = rx_max - rx_min
+                            mw_op = mx_max - mx_min
+                            if rw_op >= max(8.0, 1.08 * r_iw) and mw_op >= max(8.0, 1.04 * m_iw):
+                                r_slack = max(4.0, rw_op - r_iw)
+                                m_slack = max(4.0, mw_op - m_iw)
+                                u_ref_s = float(np.clip(0.5 + (r_cx - 0.5 * (rx_min + rx_max)) / r_slack, 0.0, 1.0))
+                                u_ren_s = float(np.clip(0.5 + (m_cx - 0.5 * (mx_min + mx_max)) / m_slack, 0.0, 1.0))
+                                side_u_pairs[s_idx_g] = (u_ref_s, u_ren_s)
+
+                        ref_cl = _detect_side_catchlight(sr_clean, sr_disc, ref_lab, ref_ch, ref_scl_full, s_mask_g, exp_lift_L=0.0)
+                        if ref_cl is not None:
+                            r_ucl, r_vcl, r_diam = ref_cl
+                            ren_cl = _detect_side_catchlight(sm_clean, sm_disc, ren_lab, ren_ch, ren_scl_full, s_mask_g, exp_lift_L=bias_L)
+                            if ren_cl is None:
+                                _catchlight_missing = True
+                                cl_drifts_ratio.append(1.0)
+                                cl_drifts_px.append(r_diam)
+                            else:
+                                m_ucl, m_vcl, _ = ren_cl
+                                d_rat = float(np.hypot(m_ucl - r_ucl, m_vcl - r_vcl))
+                                cl_drifts_ratio.append(d_rat)
+                                cl_drifts_px.append(d_rat * r_diam)
+
+                    if 0 in side_u_pairs and 1 in side_u_pairs:
+                        u_ref_L, u_ren_L = side_u_pairs[0]
+                        u_ref_R, u_ren_R = side_u_pairs[1]
+                        du_L = u_ren_L - u_ref_L
+                        du_R = u_ren_R - u_ref_R
+                        # Vergence delta |(u_ren_L - u_ren_R) - (u_ref_L - u_ref_R)| = |du_L - du_R|
+                        # catches cross-eyed / wall-eyed gaze, combined with max per-eye horizontal gaze shift.
+                        iris_vergence_error = round(float(max(abs(du_L - du_R), abs(du_L), abs(du_R))), 4)
+
+                    if cl_drifts_px:
+                        catchlight_drift_px = round(float(max(cl_drifts_px)), 2)
+                        _catchlight_max_ratio = float(max(cl_drifts_ratio))
+
                 # Dedicated Per-Eye Upper-Lash Silhouette, Weight, Outer-Wing Pitch & Eye Aspect Gates
                 # Symmetrically extracts the dark upper eyeliner/lash band (excluding interior iris
                 # including dark-brown/black/navy irises and eyebrow bars) inside shared_eye so a decent
@@ -920,6 +1156,8 @@ def evaluate_front(ref_d, ren_d, head_height_mm, out_diff=None, allow_clay=False
         "iris_iou": iris_iou,
         "iris_lab_de": iris_lab_de,
         "iris_pattern_ncc": iris_pattern_ncc,
+        "iris_vergence_error": iris_vergence_error,
+        "catchlight_drift_px": catchlight_drift_px,
         "upper_lash_iou": upper_lash_iou,
         "upper_lash_area_ratio": upper_lash_area_ratio,
         "upper_lash_wing_dy_mm": upper_lash_wing_dy_mm,
@@ -1056,6 +1294,44 @@ def evaluate_front(ref_d, ren_d, head_height_mm, out_diff=None, allow_clay=False
             )
         elif iris_pattern_ncc is not None and iris_pattern_ncc < 0.58:
             view_warnings.append(f"head_front [Iris_Pattern_Fidelity]: moderate iris pattern L-NCC {iris_pattern_ncc:.3f} < 0.580 (advisory)")
+        if not allow_clay and iris_vergence_error is not None:
+            vergence_fail_thr = 0.38 if strict_pixel_gates else 0.45
+            if iris_vergence_error > vergence_fail_thr:
+                failures.append(
+                    f"head_front [Iris_Gaze_Vergence]: asymmetric L/R horizontal iris gaze vergence error "
+                    f"{iris_vergence_error:.3f} > {vergence_fail_thr:.2f} "
+                    "(cross-eyed or wall-eyed gaze mismatch vs views/head_front.png — align irisOffsetXMm & gazeCantFactor!)"
+                )
+            elif iris_vergence_error > 0.22:
+                view_warnings.append(
+                    f"head_front [Iris_Gaze_Vergence]: L/R horizontal iris gaze vergence drift "
+                    f"{iris_vergence_error:.3f} (> 0.220; advisory)"
+                )
+        if not allow_clay and catchlight_drift_px is not None and _catchlight_max_ratio is not None:
+            cl_mm = catchlight_drift_px * mm_per_px
+            if _catchlight_missing:
+                msg_cl = (
+                    f"head_front [Catchlight_Center_Drift]: reference iris has distinct specular catchlight "
+                    f"but render iris catchlight is missing (drift={catchlight_drift_px:.1f} px / {cl_mm:.2f} mm)"
+                )
+                if strict_pixel_gates:
+                    failures.append(msg_cl)
+                else:
+                    view_warnings.append(f"[advisory] {msg_cl}")
+            elif _catchlight_max_ratio > 0.35:
+                msg_cl = (
+                    f"head_front [Catchlight_Center_Drift]: iris specular catchlight centroid drifted "
+                    f"{catchlight_drift_px:.1f} px ({cl_mm:.2f} mm, {_catchlight_max_ratio * 100.0:.0f}% of iris diameter > 35%)"
+                )
+                if strict_pixel_gates:
+                    failures.append(msg_cl)
+                else:
+                    view_warnings.append(f"[advisory] {msg_cl}")
+            elif _catchlight_max_ratio > 0.20 or catchlight_drift_px > 4.0:
+                view_warnings.append(
+                    f"head_front [Catchlight_Center_Drift]: moderate iris catchlight centroid offset "
+                    f"{catchlight_drift_px:.1f} px ({cl_mm:.2f} mm, {_catchlight_max_ratio * 100.0:.0f}% of iris diameter)"
+                )
     hw_stats, hw_fails = evaluate_headwear_coverage("head_front", ref_d, ren_d, strict_pixel_gates=strict_pixel_gates)
     if hw_stats is not None:
         view_warnings.extend(hw_stats.pop("_hw_warnings", []))

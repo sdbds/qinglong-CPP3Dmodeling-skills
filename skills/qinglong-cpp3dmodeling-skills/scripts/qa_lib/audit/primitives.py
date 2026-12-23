@@ -155,6 +155,11 @@ _BLINK_MORPH_NAMES = {
     "EA_blink_smile", "EA_blink_smile_L", "EA_blink_smile_R",
 }
 
+_EXPR_CHEEK_MORPH_NAMES = {
+    "EA_happy", "happy", "EA_happy_mouth", "EA_happy_eye", "EA_brow_happy",
+    "EA_aa", "aa",
+}
+
 
 def _resolve_tex_uv(tex_info, attrs, uv0, gltf, bin_data, acc_cache, n_verts):
     """Resolve transformed VEC2 UVs for a glTF textureInfo dict, verifying length matches vertex count."""
@@ -297,7 +302,7 @@ def extract_world_primitives(
 
     seen_meshes_counted = set()
     seen_prim_attr_keys = set()
-    for inst_node, mi, wmat in mesh_instances:
+    for inst_idx, (inst_node, mi, wmat) in enumerate(mesh_instances):
         first_instance = mi not in seen_meshes_counted
         m = meshes[mi] if 0 <= mi < len(meshes) else None
         if not isinstance(m, dict):
@@ -468,13 +473,15 @@ def extract_world_primitives(
                             )
 
             blink_deltas = {}
+            expr_deltas = {}
             targs_p = p.get("targets")
             for ti_m, targ in enumerate(targs_p if isinstance(targs_p, list) else ()):
                 if not isinstance(targ, dict):
                     continue
                 tname_m = target_names[ti_m] if ti_m < len(target_names) else ""
                 is_blink_cand = (m_is_facial_skin or m_is_body) and (tname_m in _BLINK_MORPH_NAMES)
-                if not need_fingerprints and not is_blink_cand:
+                is_expr_cand = (m_is_facial_skin or m_is_body) and (tname_m in _EXPR_CHEEK_MORPH_NAMES)
+                if not need_fingerprints and not is_blink_cand and not is_expr_cand:
                     continue
                 for tkey in sorted(targ.keys()):
                     if not need_fingerprints and tkey != "POSITION":
@@ -484,7 +491,7 @@ def extract_world_primitives(
                         fp_acc["morph"].update(tkey.encode("utf-8"))
                         _hash_quantized(fp_acc["morph"], tarr, 1e5)
                     if (
-                        is_blink_cand
+                        (is_blink_cand or is_expr_cand)
                         and tkey == "POSITION"
                         and tarr.ndim == 2
                         and tarr.shape == (len(pos_local), 3)
@@ -495,7 +502,10 @@ def extract_world_primitives(
                             d_world = tarr
                         else:
                             d_world = tarr @ M3.T
-                        blink_deltas[tname_m] = d_world
+                        if is_blink_cand:
+                            blink_deltas[tname_m] = d_world
+                        if is_expr_cand:
+                            expr_deltas[tname_m] = d_world
 
             idx, _ = extract_primitive_triangles(gltf, bin_data, p, len(pos), acc_cache=acc_cache)
             if idx is None:
@@ -594,11 +604,11 @@ def extract_world_primitives(
                     mat_uv_samples[mat_i].append(uv_samp[::step_v, :2])
 
             ntris = len(idx)
+            total_tris += ntris
+            if is_out:
+                outline_tris += ntris
             if first_instance:
                 fp_acc["tris"] += ntris
-                total_tris += ntris
-                if is_out:
-                    outline_tris += ntris
                 if oob_tri_count > 0:
                     degen_tris += oob_tri_count
 
@@ -621,72 +631,74 @@ def extract_world_primitives(
                         if m_is_facial_skin:
                             face_nonmanifold += nm
 
-                w_arr = j_arr = None
-                has_jw1 = (
-                    j1_raw is not None and w1_raw is not None
-                    and w_raw is not None and j_raw is not None
-                    and len(j_raw) == len(w_raw)
-                    and j_raw.ndim == 2 and w_raw.ndim == 2
-                    and j_raw.shape[1] >= 4 and w_raw.shape[1] >= 4
-                    and len(j1_raw) == len(j_raw) and len(w1_raw) == len(w_raw)
-                    and j1_raw.ndim == 2 and w1_raw.ndim == 2
-                    and j1_raw.shape[1] >= 4 and w1_raw.shape[1] >= 4
-                )
-                if w_raw is not None:
-                    if w_raw.ndim == 2 and w_raw.shape[1] >= 1:
-                        w_arr = w_raw.astype(np.float64)
-                        if has_jw1:
-                            w_arr = np.hstack([w_arr[:, :4], w1_raw[:, :4].astype(np.float64)])
-                        skinned_verts += len(w_arr)
+                if need_fingerprints:
+                    _hash_quantized(fp_acc["geom"], pos_local, 1e5)
+                    fp_acc["geom"].update(idx.astype(np.int32).tobytes())
+
+            w_arr = j_arr = None
+            has_jw1 = (
+                j1_raw is not None and w1_raw is not None
+                and w_raw is not None and j_raw is not None
+                and len(j_raw) == len(w_raw)
+                and j_raw.ndim == 2 and w_raw.ndim == 2
+                and j_raw.shape[1] >= 4 and w_raw.shape[1] >= 4
+                and len(j1_raw) == len(j_raw) and len(w1_raw) == len(w_raw)
+                and j1_raw.ndim == 2 and w1_raw.ndim == 2
+                and j1_raw.shape[1] >= 4 and w1_raw.shape[1] >= 4
+            )
+            if w_raw is not None:
+                if w_raw.ndim == 2 and w_raw.shape[1] >= 1:
+                    w_arr = w_raw.astype(np.float64)
+                    if has_jw1:
+                        w_arr = np.hstack([w_arr[:, :4], w1_raw[:, :4].astype(np.float64)])
+                    skinned_verts += len(w_arr)
+                    if first_instance:
                         wsum = w_arr.sum(axis=1)
                         bad = (~np.all(np.isfinite(w_arr), axis=1)) | (np.abs(wsum - 1.0) > 1e-3) | np.any(w_arr < -1e-4, axis=1)
                         weight_bad_verts += int(np.sum(bad))
                         if need_fingerprints:
                             _hash_quantized(fp_acc["weight"], w_arr, 1e4)
-                    else:
-                        skinned_verts += len(w_raw)
+                else:
+                    skinned_verts += len(w_raw)
+                    if first_instance:
                         weight_bad_verts += len(w_raw)
                         if need_fingerprints:
                             _hash_quantized(fp_acc["weight"], w_raw, 1e4)
-                if node_skin_idx is not None and j_raw is not None:
-                    n_skin_joints = len(skin_joints)
-                    if has_jw1:
-                        oob_joint_verts += count_oob_joint_indices(n_skin_joints, j_raw, w_raw, j1_raw, w1_raw)
-                    else:
-                        oob_joint_verts += count_oob_joint_indices(n_skin_joints, j_raw, w_raw)
-                if j_raw is not None:
-                    j_arr = j_raw.astype(np.uint32)
-                    if has_jw1:
-                        j_arr = np.hstack([j_arr[:, :4], j1_raw[:, :4].astype(np.uint32)])
+            if node_skin_idx is not None and j_raw is not None:
+                n_skin_joints = len(skin_joints)
+                if has_jw1:
+                    oob_joint_verts += count_oob_joint_indices(n_skin_joints, j_raw, w_raw, j1_raw, w1_raw)
+                else:
+                    oob_joint_verts += count_oob_joint_indices(n_skin_joints, j_raw, w_raw)
+            if j_raw is not None:
+                j_arr = j_raw.astype(np.uint32)
+                if has_jw1:
+                    j_arr = np.hstack([j_arr[:, :4], j1_raw[:, :4].astype(np.uint32)])
 
-                if m_is_body and not is_out and w_arr is not None and j_arr is not None and w_arr.shape == j_arr.shape and skin_joints and node_hand_bits:
-                    j_bits_lut = np.zeros(len(skin_joints), dtype=np.uint16)
-                    for ji_l, jn in enumerate(skin_joints):
-                        if is_int(jn) and jn in node_hand_bits:
-                            j_bits_lut[ji_l] = node_hand_bits[jn]
-                    valid_j = j_arr < len(j_bits_lut)
-                    active = (w_arr > 0.05) & valid_j
-                    v_bits = np.where(active, j_bits_lut[np.minimum(j_arr, max(0, len(j_bits_lut) - 1))], np.uint16(0))
-                    vert_or = np.bitwise_or.reduce(v_bits, axis=1)
-                    all_or = int(np.bitwise_or.reduce(vert_or)) if len(vert_or) > 0 else 0
-                    if all_or:
-                        if all_or & 1:
-                            left_hand_verts += int(np.count_nonzero(vert_or & 1))
-                        if all_or & 2:
-                            right_hand_verts += int(np.count_nonzero(vert_or & 2))
-                        if all_or & 4:
-                            left_distal_verts += int(np.count_nonzero(vert_or & 4))
-                        if all_or & 8:
-                            right_distal_verts += int(np.count_nonzero(vert_or & 8))
-                        for ci_f, ch in enumerate(FINGER_CHAINS):
-                            if all_or & (1 << (4 + ci_f)):
-                                left_skinned_chains.add(ch)
-                            if all_or & (1 << (9 + ci_f)):
-                                right_skinned_chains.add(ch)
-
-                if need_fingerprints:
-                    _hash_quantized(fp_acc["geom"], pos_local, 1e5)
-                    fp_acc["geom"].update(idx.astype(np.int32).tobytes())
+            if m_is_body and not is_out and w_arr is not None and j_arr is not None and w_arr.shape == j_arr.shape and skin_joints and node_hand_bits:
+                j_bits_lut = np.zeros(len(skin_joints), dtype=np.uint16)
+                for ji_l, jn in enumerate(skin_joints):
+                    if is_int(jn) and jn in node_hand_bits:
+                        j_bits_lut[ji_l] = node_hand_bits[jn]
+                valid_j = j_arr < len(j_bits_lut)
+                active = (w_arr > 0.05) & valid_j
+                v_bits = np.where(active, j_bits_lut[np.minimum(j_arr, max(0, len(j_bits_lut) - 1))], np.uint16(0))
+                vert_or = np.bitwise_or.reduce(v_bits, axis=1)
+                all_or = int(np.bitwise_or.reduce(vert_or)) if len(vert_or) > 0 else 0
+                if all_or:
+                    if all_or & 1:
+                        left_hand_verts += int(np.count_nonzero(vert_or & 1))
+                    if all_or & 2:
+                        right_hand_verts += int(np.count_nonzero(vert_or & 2))
+                    if all_or & 4:
+                        left_distal_verts += int(np.count_nonzero(vert_or & 4))
+                    if all_or & 8:
+                        right_distal_verts += int(np.count_nonzero(vert_or & 8))
+                    for ci_f, ch in enumerate(FINGER_CHAINS):
+                        if all_or & (1 << (4 + ci_f)):
+                            left_skinned_chains.add(ch)
+                        if all_or & (1 << (9 + ci_f)):
+                            right_skinned_chains.add(ch)
 
             uv_degenerate = False
             uv0_valid = uv0 if (uv0 is not None and len(uv0) == len(pos_local)) else None
@@ -750,6 +762,7 @@ def extract_world_primitives(
                                     )
 
             world_prims.append({
+                "inst_id": inst_idx,
                 "mi": mi, "pi": pi, "mname": mname, "m_is_body": m_is_body, "mat_name": mat_name,
                 "mat_double_sided": bool(mat.get("doubleSided", False)),
                 "mat_alpha_mode": str(mat.get("alphaMode", "OPAQUE")),
@@ -762,7 +775,7 @@ def extract_world_primitives(
                 "has_normal_tex": mat.get("normalTexture") is not None,
                 "oob_tri_count": oob_tri_count,
                 "is_out": is_out, "pos": pos, "nrm": nrm, "idx": idx,
-                "blink_deltas": blink_deltas, "uv_degenerate": uv_degenerate,
+                "blink_deltas": blink_deltas, "expr_deltas": expr_deltas, "uv_degenerate": uv_degenerate,
             })
 
         seen_meshes_counted.add(mi)

@@ -108,10 +108,10 @@ $skill = Join-Path $HOME '.agents\skills\qinglong-cpp3dmodeling-skills'
 | --- | --- |
 | 1 · キャラクター設定 | 原画から特徴、左右差、配色、体の比率を整理します。 |
 | 2 · 参照画像 | 頭部と全身をそれぞれ前後左右から確認し、位置合わせを承認します。 |
-| 2.5 · 参照法線 | 原画と承認済みの8枚から[カメラ空間の法線](skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md)を直接推定し、造形前に顔の起伏、髪の流れ、衣服のひだを確認します。 |
-| 3 · 下地の造形 | [8方向の法線に合わせて頂点を調整](skills/qinglong-cpp3dmodeling-skills/references/normal-draft.md)し、手直しできる下地を作ります。本番用のトポロジーとは別です。 |
+| 2.5 · 頭部参照法線（任意・既定オフ） | 明示的に有効化した場合のみ、原画と承認済みの頭部4枚から[カメラ空間の法線](skills/qinglong-cpp3dmodeling-skills/references/reference-normals.md)を推定します（計5枚。約428 MiBのローカルONNXまたは法線画像が必要。既定ではスキップ）。 |
+| 3 · 頭部下地の造形（任意） | Stage 2.5 有効時のみ、[頭部の法線から下地を作る](skills/qinglong-cpp3dmodeling-skills/references/normal-draft.md)か、[既存の頭部四角形メッシュを調整](skills/qinglong-cpp3dmodeling-skills/references/normal-fit.md)します。 |
 | 3A · 先に顔を作る | エージェントが原画の輪郭を取り、顎と中心線を固定して髪のない頭部モデルを検査します。左右の目の開き、まぶた、まつ毛の先端、頬と顎の幅を調べ、現行モデルが **PASS** の場合のみ髪に進みます。 |
-| 3B · 造形 | 髪を層ごとに作り、体と衣装を構築します。無着色モデル、ワイヤーフレーム、輪郭と隙間を確認します。画素ごとの法線の角度差は診断用で、合否判定には使いません。 |
+| 3B · 造形 | 髪を層ごとに作り、体と衣装を構築します。無着色モデル、ワイヤーフレーム、輪郭と隙間を確認します。頭部4視点の画素ごとの法線角度差は診断用で、合否判定には使いません。 |
 | 4 · マテリアル | 全体を組み立て、UV と衣装の細部を検査し、MToon 版と PBR 版を作ります。 |
 | 5–6 · リグと表情 | 人型の骨格、スキニング、揺れ物のボーンに続いて、表情と視線を検証します。 |
 | 7 · 納品 | 動作とメタデータを検証し、検査済みの VRM 1.0、GLB、PNG テクスチャを書き出します。 |

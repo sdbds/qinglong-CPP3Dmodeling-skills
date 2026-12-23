@@ -132,8 +132,11 @@ def _run(ap, args, out_dir, publish):
         sys.exit(2)
     head_frac_hint = None
     if args.head_height_m is not None:
-        if not math.isfinite(args.head_height_m) or args.head_height_m <= 0.0:
-            print(f"ERROR: --head-height-m must be finite and > 0 (got {args.head_height_m})", file=sys.stderr)
+        if not math.isfinite(args.head_height_m) or args.head_height_m <= 0.0 or args.head_height_m >= args.height_m:
+            print(
+                f"ERROR: --head-height-m must be finite, > 0, and < --height-m ({args.height_m}) (got {args.head_height_m})",
+                file=sys.stderr,
+            )
             sys.exit(2)
         head_frac_hint = args.head_height_m / args.height_m
 

@@ -37,7 +37,32 @@ import argparse
 import json
 import math
 import os
+import struct
 import sys
+import zlib
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+_PIL_DECOMPRESSION_BOMB_ERROR = getattr(Image, "DecompressionBombError", ()) if Image is not None else ()
+_CLI_INPUT_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    struct.error,
+    zlib.error,
+    EOFError,
+    SyntaxError,
+    *(
+        _PIL_DECOMPRESSION_BOMB_ERROR
+        if isinstance(_PIL_DECOMPRESSION_BOMB_ERROR, tuple)
+        else (_PIL_DECOMPRESSION_BOMB_ERROR,)
+    ),
+)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -213,7 +238,22 @@ def _run(ap, args, out_dir, publish):
                     ref_skin_lab, ref_hair_lab = fr_d["skin_lab"], fr_d["hair_lab"]
                 if args.front_render and os.path.exists(args.front_render):
                     fmr, fmf, _ = load_rgb_fg_holefilled(args.front_render)
-                    fm_d = crown_chin_align_front(fmr, fmf, ref_d=fr_d)
+                    fmp = None
+                    if args.masks_dir:
+                        cand_fm = os.path.join(args.masks_dir, "head_front.png")
+                        if os.path.isfile(cand_fm):
+                            fmp = cand_fm
+                    if fmp is None and args.mask:
+                        cand_fm = os.path.join(os.path.dirname(os.path.abspath(args.mask)), "head_front.png")
+                        if os.path.isfile(cand_fm):
+                            fmp = cand_fm
+                    if fmp is None:
+                        cand_fm = os.path.join(os.path.dirname(os.path.abspath(args.front_render)), "masks", "head_front.png")
+                        if os.path.isfile(cand_fm):
+                            fmp = cand_fm
+                    fm_mask = load_semantic_mask_aligned(fmp, fmr.shape[:2]) if fmp else None
+                    fm_cal = load_head_calibration(args.front_render, "head_front", fmp) if fm_mask is not None else None
+                    fm_d = crown_chin_align_front(fmr, fmf, mask_raw=fm_mask, ref_d=fr_d, calibration=fm_cal)
                     ren_skin_lab, ren_hair_lab = fm_d["skin_lab"], fm_d["hair_lab"]
 
                 fl_bool = args.view == "left"
@@ -301,7 +341,7 @@ def _run(ap, args, out_dir, publish):
 
         else:
             ap.error("Provide either (--ref & --render) or (--views-dir & --renders-dir)")
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except _CLI_INPUT_ERRORS as exc:
         print(f"ERROR: Failed to process face likeness inputs: {diagnostic(exc)}", file=sys.stderr)
         sys.exit(2)
 
@@ -328,7 +368,8 @@ def _run(ap, args, out_dir, publish):
         extra = (
             f"  eyeNCC={_fmt_opt(s.get('eye_feature_ncc'))}  eyeFeatIoU={_fmt_opt(s.get('eye_feat_iou'))}  "
             f"lashIoU={_fmt_opt(s.get('upper_lash_iou'))}  lashArea={_fmt_opt(s.get('upper_lash_area_ratio'), 'x')}  wingΔY={_fmt_opt(s.get('upper_lash_wing_dy_mm'), 'mm')}  "
-            f"irisIoU={_fmt_opt(s.get('iris_iou'))}  irisΔE={_fmt_opt(s.get('iris_lab_de'))}  irisPatNCC={_fmt_opt(s.get('iris_pattern_ncc'))}"
+            f"irisIoU={_fmt_opt(s.get('iris_iou'))}  irisΔE={_fmt_opt(s.get('iris_lab_de'))}  irisPatNCC={_fmt_opt(s.get('iris_pattern_ncc'))}  "
+            f"vergence={_fmt_opt(s.get('iris_vergence_error'))}  clDrift={_fmt_opt(s.get('catchlight_drift_px'), 'px')}"
             if s["is_textured_render"] else "  (clay/mono)"
         )
         if s.get("clay_eye_area_ratio") is not None:

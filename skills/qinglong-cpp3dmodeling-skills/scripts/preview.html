@@ -35,7 +35,7 @@ header button[aria-pressed=true] { color:white; background:#172330 }
 footer { justify-content:center; bottom:max(24px,env(safe-area-inset-bottom)) }
 nav { gap:10px; padding:7px; border-radius:8px; color:#f5f8fb; background:#182530; box-shadow:0 4px 18px #152d4221 }
 .group { gap:2px }
-#shots button { min-width:62px; font-weight:500 }
+#shots button { min-width:54px; font-weight:500 }
 nav button[aria-pressed=true] { color:#a4e6ff; background:#304c5b }
 label { gap:10px; padding:0 18px; border-inline:1px solid #ffffff30; height:24px; color:#dbedf5 }
 input { width:115px; margin:0; accent-color:#7fd7f3; cursor:ew-resize }
@@ -48,10 +48,14 @@ output { font-size:13px; width:38px; text-align:right; font-variant-numeric:tabu
   header button { min-width:66px }
   #hair-segs { top:calc(max(14px,env(safe-area-inset-top)) + 44px); right:14px; max-width:calc(100% - 28px) }
   footer { bottom:max(12px,env(safe-area-inset-bottom)) }
-  nav { display:grid; grid-template-columns:1fr auto; gap:4px; width:min(380px,calc(100% - 24px)); padding:6px 8px }
-  #shots button { min-width:0; flex:1 }
+  nav { display:grid; grid-template-columns:1fr auto; gap:4px; width:min(410px,calc(100% - 20px)); padding:6px 8px }
+  #shots button { min-width:0; flex:1; font-size:13px }
   label { grid-area:2/1/3/3; border-inline:none; border-top:1px solid #ffffff24; padding:4px 10px 0; height:41px }
   input { flex:1; min-width:0 }
+}
+@media(max-width:400px) {
+  nav button { min-width:31px; height:34px }
+  #shots button { font-size:12px }
 }
 @media(max-height:500px) {
   footer { bottom:6px } header { top:6px }
@@ -82,12 +86,13 @@ output { font-size:13px; width:38px; text-align:right; font-variant-numeric:tabu
 <footer>
   <nav aria-label="Camera and Lighting">
     <div id="shots" class="group" role="group" aria-label="Presets">
-      <button data-shot="body">全身</button><button data-shot="face">面部</button>
+      <button data-shot="body">全身</button><button data-shot="face">面部</button><button data-shot="oblique">斜俯</button>
       <button data-shot="costume">服饰</button><button data-shot="shoes">鞋履</button>
     </div>
     <label title="主光方位"><input id="light-angle" aria-label="主光方位" type="range" min="-180" max="180" value="-28"><output id="light-output">-28°</output></label>
     <div class="group">
       <button id="turn" aria-pressed="false" title="自动旋转" aria-label="自动旋转"></button>
+      <button id="snapPng" title="透明截图" aria-label="透明截图"></button>
       <button id="reset" title="重置视角与灯光" aria-label="重置视角与灯光"></button>
     </div>
   </nav>

@@ -1,9 +1,8 @@
-"""Example artist pass on the board-derived draft. Coordinates trace the printed front panels."""
+"""Example artist pass on the head-only board-derived draft. Coordinates trace the printed head front panel."""
 from pathlib import Path
 import argparse
 
 import numpy as np
-from PIL import Image
 from scipy import ndimage as ndi
 from scipy.interpolate import PchipInterpolator
 
@@ -32,14 +31,18 @@ class Traces:
         # follows its own layer even where the final projection is occluded.
         if parent not in self.surfaces:
             v = self.parts[parent][0]
+            if not len(v):
+                raise ValueError(f"Empty parent mesh: {parent}")
             u = np.rint(self.cx + self.scale * v[:, 0]).astype(int)
             w = np.rint(self.top + self.scale * (1.68 - v[:, 1])).astype(int)
-            surface = np.full((w.max() + 1, u.max() + 1), -np.inf)
-            np.maximum.at(surface, (w, u), v[:, 2])
+            w0, u0 = min(0, int(w.min())), min(0, int(u.min()))
+            surface = np.full((int(w.max()) - w0 + 1, int(u.max()) - u0 + 1), -np.inf)
+            np.maximum.at(surface, (w - w0, u - u0), v[:, 2])
             surface = ndi.maximum_filter(surface, size=7)
             nearest = ndi.distance_transform_edt(~np.isfinite(surface), return_distances=False, return_indices=True)
-            self.surfaces[parent] = ndi.gaussian_filter(surface[tuple(nearest)], 2.2)
-        return ndi.map_coordinates(self.surfaces[parent], (y, x), order=1, mode="nearest")
+            self.surfaces[parent] = (ndi.gaussian_filter(surface[tuple(nearest)], 2.2), w0, u0)
+        grid_z, w0, u0 = self.surfaces[parent]
+        return ndi.map_coordinates(grid_z, (np.asarray(y) - w0, np.asarray(x) - u0), order=1, mode="nearest")
 
     def sweep(self, parent, name, trace, thickness, lift=0):
         # Each board-space (x,y,half-width) sample controls an editable quad loop.
@@ -69,86 +72,59 @@ def tube_mesh(points):
     return np.vstack([points.reshape(-1, 3), tips]), np.vstack([quads, caps])
 
 
-def profile(parts):
+def _resolve_face_name(parts):
+    if "Face" in parts:
+        return "Face"
+    if "Head" in parts:
+        return "Head"
+    raise KeyError("Expected 'Face' or 'Head' mesh in draft OBJ")
+
+
+def profile(parts, face_name=None):
     # Pin the exposed midline to the profile where the smoothed field lost the nose.
-    face = parts["Face"][0]
-    unit = 354 / .2567
-    y = 202 + unit * (1.68 - face[:, 1])
-    trace = [(417,802),(440,805),(455,801),(467,792),(474,782),(482,788),
-             (497,798),(506,798),(511,805),(516,805),(521,809),(549,816),(555,824)]
-    rows, side_x = np.array(trace).T
-    measured = np.array([face[np.abs(y-row) < 2.5, 2].max() for row in rows])
-    shift = PchipInterpolator(rows, (951-side_x)/unit - measured)(np.clip(y, rows[0], rows[-1]))
-    front = np.clip((face[:, 2] - .055) / .035, 0, 1)
-    falloff = np.exp(-.5 * (face[:, 0] / .006)**2) * np.exp(-.5 * ((y-472)/22)**2)
-    face[:, 2] += .38 * front * falloff * shift
-    parts["Ear_L"][0][:, 0] += .006
-    lock = parts["Hair_Side_R"][0]
-    lock[:, 2] -= .028 * np.clip((1.485 - lock[:, 1]) / .12, 0, 1)
-    arm = parts["UpperArm_L"][0]
-    arm[:, 2] -= .078 * np.clip((arm[:, 0] - .155) / .116, 0, 1)
-    parts["Skirt_Ribbon"][0][:, 2] += .091
-
-
-def correct_side_envelope(parts, folder):
-    # Residual drift is most visible at the legs. Warp the mesh once, in world Z,
-    # toward the mean of both side contours; do not change any reference camera.
-    factor = 794 / 1.68
-    def bounds(y, z):
-        low, high = np.full(864, np.inf), np.full(864, -np.inf)
-        np.minimum.at(low, y, z)
-        np.maximum.at(high, y, z)
-        valid = np.flatnonzero(np.isfinite(low))
-        return np.array([np.interp(np.arange(864), valid, v[valid]) for v in (low, high)])
-
-    profiles = []
-    for name, sign in (("left", -1), ("right", 1)):
-        with Image.open(folder / f"body_{name}.png") as image:
-            y, x = np.where(np.asarray(image.getchannel("A")) > 0)
-        profiles.append(bounds(y, (x - 432) * sign / factor))
-    target = np.mean(profiles, axis=0)
-    vertices = np.vstack([v for v, _ in parts.values()])
-    rows = (1.68 - vertices[:, 1]) * factor + 35
-    old = bounds(np.rint(rows).astype(int), vertices[:, 2])
-    shift = ndi.gaussian_filter1d((target - old).mean(axis=0), 19)
-    ratio = np.ptp(target, axis=0) / np.maximum(.04, np.ptp(old, axis=0))
-    stretch = ndi.gaussian_filter1d(np.clip(ratio, .78, 1.21) - 1, 19)
-    mid = ndi.gaussian_filter1d(old.mean(axis=0), 19)
-    for v, _ in parts.values():
-        y = (1.68 - v[:, 1]) * factor + 35
-        d, k, center = [np.interp(y, np.arange(864), x) for x in (shift, stretch, mid)]
-        v[:, 2] += np.clip((y-155)/26, 0, 1) * (d + (v[:, 2] - center)*k)
-
-
-def fingers(parts, side, sign):
-    # Fingers behind the palm are unresolved in the four projections. This fan
-    # is an explicit artist correction, not part of the normal-fitting score.
-    palm = parts["Hand_" + side][0]
-    u = sign * palm[:, 0]
-    t = np.clip((u - .575) / .11, 0, 1)
-    palm[:, 0] -= sign * .058 * np.clip((u - .6) / .12, 0, 1)
-    palm[:, 1] += t * (.005 - .50 * (palm[:, 1] - 1.318))
-    palm[:, 2] += t * .42 * (palm[:, 2] + .052)
-    angle = np.arange(12) * (np.pi/6)
-    s = np.linspace(0, 1, 12)
-    r = np.interp(s, [0, .15, .54, .90, 1], [.36, 1, .87, .63, .12]) * .009
-    for i, (length, start, spread, drop) in enumerate([
-            (.080, -.021,-.014,.005), (.094,-.007,-.005,.003), (.098,.008,.007,.006),
-            (.090,.022,.019,.009), (.062,.023,.045,-.021)]):
-        x = sign * ((.603 if i == 4 else .625) + s * length)
-        y = 1.32 + s*drop - .004*np.sin(s*np.pi)
-        z = -.052 + start + s*spread
-        points = np.stack([np.broadcast_to(x[:,None], (12,12)), y[:,None] - sign*r[:,None]*np.cos(angle),
-                           z[:,None] + r[:,None]*np.sin(angle)], axis=-1)
-        parts[f"Finger_{i}_{side}"] = tube_mesh(points)
+    face_name = face_name or _resolve_face_name(parts)
+    face = parts[face_name][0]
+    if len(face):
+        unit = 354 / .2567
+        y = 202 + unit * (1.68 - face[:, 1])
+        trace = [(417,802),(440,805),(455,801),(467,792),(474,782),(482,788),
+                 (497,798),(506,798),(511,805),(516,805),(521,809),(549,816),(555,824)]
+        valid_rows, valid_deltas = [], []
+        y_min, y_max = float(y.min()), float(y.max())
+        for row, sx in trace:
+            band = np.abs(y - row) < 2.5
+            if band.any():
+                z_max = float(face[band, 2].max())
+            elif y_min <= row <= y_max:
+                z_max = float(face[int(np.argmin(np.abs(y - row))), 2])
+            else:
+                continue
+            valid_rows.append(float(row))
+            valid_deltas.append((951 - sx) / unit - z_max)
+        if len(valid_rows) >= 2:
+            rows_arr = np.asarray(valid_rows)
+            shift = PchipInterpolator(rows_arr, np.asarray(valid_deltas))(np.clip(y, rows_arr[0], rows_arr[-1]))
+        elif len(valid_rows) == 1:
+            shift = valid_deltas[0]
+        else:
+            shift = 0.0
+        front = np.clip((face[:, 2] - .055) / .035, 0, 1)
+        falloff = np.exp(-.5 * (face[:, 0] / .006)**2) * np.exp(-.5 * ((y-472)/22)**2)
+        face[:, 2] += .38 * front * falloff * shift
+    if "Ear_L" in parts:
+        parts["Ear_L"][0][:, 0] += .006
+    if "Hair_Side_R" in parts:
+        lock = parts["Hair_Side_R"][0]
+        lock[:, 2] -= .028 * np.clip((1.485 - lock[:, 1]) / .12, 0, 1)
 
 
 def refine(parts):
-    profile(parts)
+    face_name = _resolve_face_name(parts)
+    profile(parts, face_name)
     face = Traces(parts, 401, 202, 354 / .2567)
     for side, sign in (("L", 1), ("R", -1)):
         def line(name, trace, depth, offset=0):
-            face.sweep("Face", name + "_" + side, [(401 + sign*x, y, r) for x, y, r in trace], depth, offset)
+            face.sweep(face_name, name + "_" + side, [(401 + sign*x, y, r) for x, y, r in trace], depth, offset)
         line("Eye", [(20,444,1),(29,442,7),(46,441,13),(57,439,13),(68,436,8),(76,432,1)], 3.4, -.6)
         line("Eye_Iris", [(49,428,.5),(49,432,9),(49,440,12),(49,449,9),(49,453,.5)], 1.35, 2.35)
         line("Eye_Pupil", [(49,433,.4),(49,436,3.7),(49,440,4.6),(49,446,.5)], .85, 3.4)
@@ -156,28 +132,9 @@ def refine(parts):
         line("Lash_Tip", [(66,427,1.8),(75,424,1.4),(80,418,.35)], 1.2, .6)
         line("Lash_Lower", [(36,453,.3),(51,455,.65),(64,451,1.05),(73,442,.45)], 1, .3)
         line("Brow", [(19,416,.55),(39,408,1.8),(56,405,2),(72,406,.35)], 1.25, .25)
-    face.sweep("Face", "Mouth", [(378,516,.2),(394,514,1.3),(406,514,1.2),(422,516,.25)], .9, .25)
-    face.sweep("Ear_L", "Ear_Rim", [(490,447,.8),(504,428,3.7),(513,430,3.4),(511,454,3.1),(498,468,.4)], 1.7)
-
-    torso = Traces(parts, 501, 798, 794 / 1.68)
-    for side, sign in (("L", 1), ("R", -1)):
-        fingers(parts, side, sign)
-        def line(parent, name, trace, depth, lift=0):
-            torso.sweep(parent, name + "_" + side, [(501 + sign*x, y, r) for x, y, r in trace], depth, lift)
-        line("Top", "Chest_Strap", [(0,963,2.4),(27,953,3),(63,963,3),(75,968,2)], 3)
-        line("Top", "Top_Trim", [(21,932,2),(31,960,4),(39,982,3.5),(22,1013,3),(5,1030,2)], 3.6)
-        line("Top", "Chest_Band", [(0,1031,5),(18,1028,5),(47,1023,4)], 4)
-        line("Outerwear", "Coat_Piping", [(100,941,2),(62,1020,4),(59,1056,4),(86,1131,4),(112,1201,1)], 3.7)
-        line("Sleeve_" + side, "Cuff", [(251,942,3),(259,965,6),(258,990,4)], 4)
-        line("Shoe_" + side, "Sole", [(10,1579,3),(31,1582,4),(57,1578,3)], 4)
-        for i in range(3):
-            line("Shoe_" + side, "Lace" + str(i), [(21,1518+i*11,1),(33,1527+i*11,2.7),(45,1518+i*11,1)], 3)
-    torso.sweep("Body", "Choker", [(484,922,3),(501,925,4),(517,922,3)], 3)
-    torso.sweep("Belt", "Buckle", [(485,1092,2),(489,1101,7),(488,1110,3)], 5, 2)
-    torso.sweep("Leg_L", "Leg_Strap", [(512,1203,3),(535,1207,5),(559,1205,4)], 3.2)
-    torso.sweep("Leg_L", "Leg_Strap_Lower", [(514,1228,2),(538,1214,3.4),(558,1207,2)], 3)
-    for i, x in enumerate((428,452,477,522,546,573)):
-        torso.sweep("Skirt", "Skirt_Fold_" + str(i), [(500+.72*(x-500),1111,2),(x,1165,5),(x+2,1184,2)], 4)
+    face.sweep(face_name, "Mouth", [(378,516,.2),(394,514,1.3),(406,514,1.2),(422,516,.25)], .9, .25)
+    if "Ear_L" in parts:
+        face.sweep("Ear_L", "Ear_Rim", [(490,447,.8),(504,428,3.7),(513,430,3.4),(511,454,3.1),(498,468,.4)], 1.7)
     return parts
 
 
@@ -186,13 +143,18 @@ def main():
     parser.add_argument("workspace", type=Path)
     folder = parser.parse_args().workspace / "build/normal_draft"
     parts = refine(load_parts(folder / "sculpt.obj"))
-    correct_side_envelope(parts, folder.parents[1] / "views")
     with (folder / "refined.obj").open("w", encoding="ascii") as file:
         offset = 1
         for name, (v, f) in parts.items():
             file.write(f"o {name}\n")
-            np.savetxt(file, v, fmt="v %.8f %.8f %.8f")
-            np.savetxt(file, f + offset, fmt="f %d %d %d %d")
+            v_arr = np.ascontiguousarray(v, dtype=np.float64)
+            for i in range(0, len(v_arr), 4096):
+                chunk = v_arr[i:i + 4096]
+                file.write(("v %.8f %.8f %.8f\n" * len(chunk)) % tuple(chunk.reshape(-1).tolist()))
+            f_arr = np.ascontiguousarray(f + offset, dtype=np.int64)
+            for i in range(0, len(f_arr), 4096):
+                chunk = f_arr[i:i + 4096]
+                file.write(("f %d %d %d %d\n" * len(chunk)) % tuple(chunk.reshape(-1).tolist()))
             offset += len(v)
 
 

@@ -110,9 +110,9 @@ export function createPlayer(getViewer, onStep, onChangeItem) {
       holder.append(...registered.layers);
     } else if(step.crop) {
       const {index,cols,rows}=step.crop;
-      if(w%cols || h%rows || index>=cols*rows) throw new Error('Unknown sheet');
-      w/=cols;
-      h/=rows;
+      if(w<cols || h<rows || index>=cols*rows) throw new Error('Unknown sheet');
+      w=Math.floor(w/cols);
+      h=Math.floor(h/rows);
       const tile=el('canvas');
       tile.width=w; tile.height=h;
       tile.getContext('2d').drawImage(first,index%cols*w,Math.floor(index/cols)*h,w,h,0,0,w,h);
@@ -133,12 +133,14 @@ export function createPlayer(getViewer, onStep, onChangeItem) {
       const slider=el('input');
       slider.type='range';
       slider.max='100';
+      slider.step='any';
       slider.setAttribute('aria-label',t('参考图与渲染图的分界'));
       const wipe=f=>{
-        const p=100*f+'%';
+        const clamped=Math.max(0,Math.min(1,f));
+        const p=100*clamped+'%';
         overlay.style.clipPath='inset(0 0 0 '+p+')';
         marker.style.left=p;
-        slider.value=String(f*100);
+        slider.value=String(clamped*100);
       };
       anim=t=>{
         marker.hidden=slider.hidden=fade;
@@ -153,15 +155,16 @@ export function createPlayer(getViewer, onStep, onChangeItem) {
           renTag.style.opacity=Math.min(1,2*mix);
         } else {
           overlay.style.opacity=refTag.style.opacity=renTag.style.opacity=1;
-          wipe(0.5-0.44*Math.cos(t*Math.PI*2));
+          wipe(0.5-0.5*Math.cos(t*Math.PI*2));
         }
       };
       slider.oninput=()=>{
         transport(false);
-        pos=track[current].start+track[current].duration*Math.acos(Math.max(-1,Math.min(1,(.5-slider.value/100)/.44)))/(2*Math.PI);
+        const f=Math.max(0,Math.min(1,(Number(slider.value)||0)/100));
+        pos=track[current].start+track[current].duration*Math.acos(Math.max(-1,Math.min(1,1-2*f)))/(2*Math.PI);
         seek.value=pos;
         $('#clock').textContent=clock(pos)+' / '+clock(total);
-        wipe(slider.value/100);
+        wipe(f);
       };
       holder.append(marker,slider,refTag,renTag);
     } else {
@@ -207,7 +210,7 @@ export function createPlayer(getViewer, onStep, onChangeItem) {
     });
     seek.max=total;
     if(at===null) go(idx,auto);
-    else {pos=at;transport(auto);update()}
+    else {pos=Math.max(0,Math.min(total,at));transport(auto);update()}
   }
   $('#play').onclick=()=>{
     if(!playing && pos>=total) go(0);

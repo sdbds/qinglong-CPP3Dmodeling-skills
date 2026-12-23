@@ -662,9 +662,49 @@ def _clamp_chin_fallback(fallback_y, p, x_mid, half_w, raw_ymin, top_y, y_nose, 
     return float(np.clip(fallback_y, y_lo, y_hi))
 
 
+def _estimate_cranial_dome_top_y(p, x_mid, half_w, raw_ymin, raw_top_y, ant=None):
+    """Estimate central skull crown Y, ignoring tall narrow lateral ear/horn spikes above the forehead/crown."""
+    hw = max(1e-3, float(half_w))
+    central_m = np.abs(p[:, 0] - x_mid) <= 0.35 * hw
+    if int(np.sum(central_m)) < 8:
+        return raw_top_y
+    dome_top_y = float(p[central_m, 1].max())
+    sag_m = np.abs(p[:, 0] - x_mid) <= 0.18 * hw
+    if int(np.sum(sag_m)) >= 6:
+        sag_top_y = float(p[sag_m, 1].max())
+        if dome_top_y - sag_top_y > max(0.020, 0.10 * max(1e-3, sag_top_y - raw_ymin)):
+            dome_top_y = sag_top_y
+    elif ant is not None and len(ant) >= 12:
+        ant_c = ant[np.abs(ant[:, 0] - x_mid) <= 0.35 * hw]
+        if len(ant_c) >= 6:
+            dome_top_y = min(dome_top_y, float(ant_c[:, 1].max()))
+    base_span = max(1e-3, dome_top_y - raw_ymin)
+    if raw_top_y - dome_top_y > max(0.015, 0.08 * base_span):
+        return dome_top_y
+    return raw_top_y
+
+
+def has_body_torso_stack(P, ymin, raw_h):
+    """Return True only when P spans a full/upper body with torso/shoulders below, not a standalone head + tall ears."""
+    if P is None or len(P) < 30 or raw_h <= 0.45:
+        return False
+    if raw_h >= 0.95:
+        return True
+    x_mid = float(np.median(P[:, 0]))
+    abs_x = np.abs(P[:, 0] - x_mid)
+    low_m = (P[:, 1] >= ymin + 0.05 * raw_h) & (P[:, 1] <= ymin + 0.55 * raw_h)
+    up_m = (P[:, 1] >= ymin + 0.65 * raw_h) & (P[:, 1] <= ymin + 0.95 * raw_h)
+    if int(np.sum(low_m)) < 12 or int(np.sum(up_m)) < 12:
+        return False
+    w_low = float(np.percentile(abs_x[low_m], 98))
+    w_up = float(np.percentile(abs_x[up_m], 95))
+    sag_top_m = (P[:, 1] >= ymin + 0.85 * raw_h) & (abs_x <= max(0.015, 0.35 * max(w_up, 1e-3)))
+    return (w_low >= 1.25 * max(w_up, 1e-3)) and (int(np.sum(sag_top_m)) >= 4)
+
+
 def detect_anterior_chin_y(p):
     """Detect chin Y via anterior midline Z-profile inflection (used by topology face-flow analyzer)."""
-    raw_ymin, top_y = float(p[:, 1].min()), float(p[:, 1].max())
+    raw_ymin, raw_top_y = float(p[:, 1].min()), float(p[:, 1].max())
     x_mid = float(np.median(p[:, 0]))
     z0 = float(np.median(p[:, 2]))
     z_front = float(np.percentile(p[:, 2], 99))
@@ -676,14 +716,15 @@ def detect_anterior_chin_y(p):
     if len(front_v) < 10:
         return None
     half_w = max(1e-3, float(np.percentile(np.abs(front_v[:, 0] - x_mid), 98)))
+    top_y = _estimate_cranial_dome_top_y(p, x_mid, half_w, raw_ymin, raw_top_y, ant=front_v)
     mid_tol = max(1e-3, 0.24 * half_w)
 
-    mid_ant = p[(np.abs(p[:, 0] - x_mid) < mid_tol) & (p[:, 2] > z0 - 0.15 * z_depth)]
+    mid_ant = p[(np.abs(p[:, 0] - x_mid) < mid_tol) & (p[:, 2] > z0 - 0.15 * z_depth) & (p[:, 1] <= top_y + 1e-4)]
     chin_y, y_nose, y_throat = _midline_z_profile_chin_and_nose(
         mid_ant[:, 1], mid_ant[:, 2], raw_ymin, top_y, z_depth
     )
     if chin_y is None:
-        mid_f = front_v[np.abs(front_v[:, 0] - x_mid) < mid_tol]
+        mid_f = front_v[(np.abs(front_v[:, 0] - x_mid) < mid_tol) & (front_v[:, 1] <= top_y + 1e-4)]
         if len(mid_f) < 5:
             return None
         chin_y = _clamp_chin_fallback(
@@ -724,19 +765,22 @@ def detect_face_chin_y(pos, nrm, fwd_sign=1.0):
     if len(mid_front) < 5:
         return None
 
-    raw_ymin, head_top_y = float(p[:, 1].min()), float(p[:, 1].max())
+    raw_ymin, raw_top_y = float(p[:, 1].min()), float(p[:, 1].max())
+    head_top_y = _estimate_cranial_dome_top_y(p, x_mid, face_hw, raw_ymin, raw_top_y, ant=ant)
     z0 = float(np.median(pz))
     z_jaw_cut = z0 if (z_max - z0) >= 0.30 * face_hw else (z_min + 0.25 * z_span)
     ant_jaw = p[(nz > 0.15) & (pz > z_jaw_cut)]
     if len(ant_jaw) < 12:
         ant_jaw = ant
-    mid_ant_sel = (np.abs(p[:, 0] - x_mid) < mid_tol) & (pz >= z_min + 0.35 * z_span)
+    mid_ant_sel = (np.abs(p[:, 0] - x_mid) < mid_tol) & (pz >= z_min + 0.35 * z_span) & (p[:, 1] <= head_top_y + 1e-4)
     chin_y, y_nose, y_throat = _midline_z_profile_chin_and_nose(
         p[mid_ant_sel, 1], pz[mid_ant_sel], raw_ymin, head_top_y, max(1e-3, z_max - z0)
     )
     if chin_y is None:
+        mid_front_c = mid_front[mid_front[:, 1] <= head_top_y + 1e-4]
+        fb_min = float(mid_front_c[:, 1].min()) if len(mid_front_c) > 0 else float(mid_front[:, 1].min())
         chin_y = _clamp_chin_fallback(
-            float(mid_front[:, 1].min()), p, x_mid, face_hw, raw_ymin, head_top_y, y_nose, y_throat
+            fb_min, p, x_mid, face_hw, raw_ymin, head_top_y, y_nose, y_throat
         )
     h_span = max(1e-3, head_top_y - chin_y)
     return chin_y, head_top_y, h_span, face_hw, x_mid, z_min, z_span, z_jaw_cut, ant_jaw
@@ -794,10 +838,17 @@ def detect_body_head_neck_y(P, ymin, body_h):
             and sw_c <= 0.27 * body_h
             and above_max_x <= 0.29 * body_h
             and sh_below > w_core_n * 1.25
+            and sh_below >= 1.02 * sw_c
         ):
             continue
 
         head_h = 1.0 - f_n
+        sag_cran_m = (
+            (P[:, 1] >= ymin + (f_n + 0.55 * head_h) * body_h)
+            & (abs_x <= max(0.015, 0.32 * sw_c))
+        )
+        if int(np.sum(sag_cran_m)) < 4 or float(P[sag_cran_m, 1].max()) < ymin + (f_n + 0.78 * head_h) * body_h:
+            continue
         mid_cran_m = (
             (P[:, 1] >= ymin + (f_n + 0.50 * head_h) * body_h)
             & (P[:, 1] <= ymin + (f_n + 0.85 * head_h) * body_h)

@@ -2,8 +2,27 @@
 import math
 import numpy as np
 from PIL import Image, ImageDraw
-from ..gltf_io import compute_scene_transforms, read_accessor, extract_triangles
+from ..gltf_io import (
+    build_skin_joint_mats,
+    compute_lbs_matrices,
+    compute_scene_transforms,
+    extract_triangles,
+    is_int,
+    read_accessor,
+)
+from ..mesh_roles import (
+    _NON_SKIN_MAT_EXCLUDE,
+    _STRICT_HEADWEAR_TOKENS,
+    is_eyeball_name,
+    is_facial_skin_mesh_name,
+    is_hair_base_vol_name,
+    is_hair_dynamic_mesh_name,
+    is_lash_mesh_name,
+    is_outline_material,
+    tokenize_set,
+)
 from .image_ops import label_components, largest_component
+from .ortho import ortho_depth
 
 SIZE, SPAN = 1024, 640
 CX, CY = SIZE // 2, 840
@@ -49,6 +68,11 @@ def make_target(front, size):
     out = dict(chin=chin.tolist(), scale=scale, rows={}, occlusions=[])
     for side in SIDES:
         data = c.get(side)
+        if isinstance(data,dict) and data.get('occluded') is True:
+            # A visible fragment is not a smaller eye. Never fit a lid to the edge of a bang.
+            out['occlusions'].append(side)
+            out[side] = None
+            continue
         if not isinstance(data,dict) or not isinstance(data.get('opening'),list) or len(data['opening'])<5:
             raise ValueError(f'{side}: trace the visible opening with at least five vertices')
         polygon = trace(data['opening'],len(data['opening']))
@@ -59,80 +83,157 @@ def make_target(front, size):
         ImageDraw.Draw(im).polygon([tuple(p) for p in polygon], fill=1)
         out[side] = dict(mask=np.asarray(im,dtype=bool), lash=lash)
         measure_eye(out[side])
-        if data.get('occluded'):
-            out['occlusions'].append(side)
+        if data.get('occluded', False) is not False:
+            raise ValueError(f'{side}: occluded must be a boolean')
+    if 'occluded' in c and not isinstance(c['occluded'], bool):
+        raise ValueError('contours: occluded must be a boolean')
+    face_occluded = c.get('occluded') is True
     for name in BANDS:
+        if face_occluded and c.get(name) is None:
+            out[name] = None
+            continue
         (x0,y0),(x1,y1) = trace(c.get(name))
         if not x0<CX<x1 or abs(y0-y1)>2 or not CY-SPAN*.6<y0<CY:
             raise ValueError(f'{name}: expected a horizontal face-width segment above the chin')
         out[name] = [x0,x1]
         out['rows'][name] = round((y0+y1)/2)
-    if out['rows']['jaw']<=out['rows']['lower_cheek']:
+    if 'jaw' in out['rows'] and 'lower_cheek' in out['rows'] and out['rows']['jaw']<=out['rows']['lower_cheek']:
         raise ValueError('Jaw slice must be below the lower cheek slice')
-    if c.get('occluded'):
+    if face_occluded:
         out['occlusions'].append('face')
     return out
 
 
 def _depth(tris):
     """Opaque, +Z-facing ID projection; interpolate depth before separating lids from lashes."""
-    depth = np.full(SIZE*SIZE,-np.inf)
-    for start in range(0,len(tris),96):
-        tri = tris[start:start+96]
-        lo = np.clip(np.ceil(tri[:,:,:2].min(1)),0,SIZE).astype(int)
-        hi = np.clip(np.floor(tri[:,:,:2].max(1))+1,0,SIZE).astype(int)
-        widths = hi-lo
-        counts = widths.prod(1)
-        # Bound work for large off-scale triangles.
-        if counts.sum()>2_000_000:
-            for t in tri:
-                np.maximum(depth,_depth(t[None]).ravel(),out=depth)
-            continue
-        ids = np.repeat(np.arange(len(tri)),counts)
-        k = np.arange(len(ids)) - (counts.cumsum()-counts)[ids]
-        x = lo[ids,0]+k%widths[ids,0]
-        y = lo[ids,1]+k//widths[ids,0]
-        a,b,c = tri[:,0], tri[:,1]-tri[:,0], tri[:,2]-tri[:,0]
-        det = b[:,0]*c[:,1]-c[:,0]*b[:,1]
-        dx,dy = x-a[ids,0], y-a[ids,1]
-        ok = np.abs(det)>1e-9
-        divisor = np.where(ok,det,1)[ids]
-        u = (dx*c[ids,1]-dy*c[ids,0])/divisor
-        v = (dy*b[ids,0]-dx*b[ids,1])/divisor
-        inside = ok[ids] & (u>=-1e-7) & (v>=-1e-7) & (u+v<=1.0000001)
-        z = a[ids,2]+u*b[ids,2]+v*c[ids,2]
-        np.maximum.at(depth,(y*SIZE+x)[inside],z[inside])
-    return depth.reshape(SIZE,SIZE)
+    if len(tris) == 0:
+        return np.full((SIZE, SIZE), -np.inf)
+    b, c = tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]
+    det = c[:, 0] * b[:, 1] - b[:, 0] * c[:, 1]
+    return ortho_depth(tris[det > 1e-9], (SIZE, SIZE))
+
+
+def _mesh_role(raw_name):
+    low = (raw_name or '').lower()
+    explicit = {
+        'face': 'face', 'head': 'face', 'body_head': 'face',
+        'eye_l': 'eye', 'eye_r': 'eye', 'eyeball_l': 'eye', 'eyeball_r': 'eye', 'eyes': 'eye', 'eyeballs': 'eye',
+        'brows_lashes': 'lash', 'lashes': 'lash', 'lashes_l': 'lash', 'lashes_r': 'lash',
+    }.get(low)
+    if explicit:
+        return explicit
+    if is_lash_mesh_name(raw_name):
+        return 'lash'
+    if is_eyeball_name(raw_name):
+        return 'eye'
+    if is_facial_skin_mesh_name(raw_name):
+        return 'face'
+    return None
 
 
 def project_model(gltf, binary, head_m, chin_mm, target):
     """Use the actual neutral mesh at authored scale, not model-authored 2D traces."""
     if not np.isfinite([head_m,chin_mm]).all() or head_m<=0:
         raise ValueError('Invalid head height or chinY in anatomy.json')
+    occlusions = set(target.get('occlusions', ()))
+    nodes = gltf.get('nodes') if isinstance(gltf.get('nodes'), list) else []
+    meshes = gltf.get('meshes') if isinstance(gltf.get('meshes'), list) else []
+    materials = gltf.get('materials') if isinstance(gltf.get('materials'), list) else []
+    _, world_mats, instances = compute_scene_transforms(gltf, include_skin=True)
+    acc_cache, skin_cache = {}, {}
+    eye4 = np.eye(4, dtype=np.float64)
     groups = {'face':[], 'eye':[], 'lash':[]}
-    for node,idx,world in compute_scene_transforms(gltf)[2]:
-        mesh = gltf['meshes'][idx]
-        name = (mesh.get('name') or gltf['nodes'][node].get('name','')).lower()
-        if name.startswith(('hair','headwear','bangs','fringe')):
+    for node,idx,world,skin_idx in instances:
+        mesh = meshes[idx]
+        node_name = nodes[node].get('name', '') if is_int(node) and 0 <= node < len(nodes) and isinstance(nodes[node], dict) else ''
+        raw_name = mesh.get('name') or node_name
+        name = raw_name.lower()
+        toks = tokenize_set(raw_name)
+        if (
+            name.startswith(('hair','headwear','bangs','fringe'))
+            or is_hair_base_vol_name(raw_name)
+            or is_hair_dynamic_mesh_name(raw_name)
+            or bool(toks & _STRICT_HEADWEAR_TOKENS)
+        ):
             raise ValueError('Stage 3A requires the bare head before hair and headwear')
-        role = {'face':'face','eye_l':'eye','eye_r':'eye','brows_lashes':'lash','lashes':'lash'}.get(name)
-        if not role:
-            continue
-        for prim in mesh['primitives']:
-            xyz = read_accessor(gltf,binary,prim['attributes']['POSITION'])
-            p = xyz@world[:3,:3].T + world[:3,3]
+        base_role = _mesh_role(raw_name)
+        joint_mats = None
+        use_lbs = False
+        if skin_idx is not None:
+            if skin_idx not in skin_cache:
+                jm = build_skin_joint_mats(gltf, binary, skin_idx, world_mats, acc_cache=acc_cache)
+                is_id = bool(jm is not None and np.allclose(jm, eye4[None, :, :], atol=1e-6))
+                skin_cache[skin_idx] = (jm, is_id)
+            joint_mats, is_id = skin_cache[skin_idx]
+            use_lbs = (joint_mats is not None) and (not is_id)
+        use_world = (skin_idx is None) or (joint_mats is None)
+        flip_winding = use_world and (float(np.linalg.det(world[:3, :3])) < 0.0)
+        for prim in mesh.get('primitives') or ():
+            if not isinstance(prim, dict):
+                continue
+            mat_i = prim.get('material')
+            mat = materials[mat_i] if is_int(mat_i) and 0 <= mat_i < len(materials) and isinstance(materials[mat_i], dict) else {}
+            if is_outline_material(mat):
+                continue
+            mat_name = str(mat.get('name') or '')
+            role = base_role
+            if mat_name:
+                if is_lash_mesh_name(mat_name):
+                    role = 'lash'
+                elif is_eyeball_name(mat_name):
+                    role = 'eye'
+                elif role == 'face' and (tokenize_set(mat_name) & _NON_SKIN_MAT_EXCLUDE):
+                    continue
+                elif role is None and is_facial_skin_mesh_name(mat_name):
+                    role = 'face'
+            if not role:
+                continue
+            attrs = prim.get('attributes') if isinstance(prim.get('attributes'), dict) else {}
+            if 'POSITION' not in attrs:
+                continue
+            xyz = read_accessor(gltf, binary, attrs['POSITION'], acc_cache=acc_cache).astype(np.float64)
+            if xyz.ndim != 2 or xyz.shape[1] < 3:
+                raise ValueError('Non-VEC3 face positions')
+            M_v = None
+            if not use_world:
+                if use_lbs:
+                    j0 = read_accessor(gltf, binary, attrs['JOINTS_0'], acc_cache=acc_cache) if 'JOINTS_0' in attrs else None
+                    w0 = read_accessor(gltf, binary, attrs['WEIGHTS_0'], acc_cache=acc_cache) if 'WEIGHTS_0' in attrs else None
+                    j1 = read_accessor(gltf, binary, attrs['JOINTS_1'], acc_cache=acc_cache) if 'JOINTS_1' in attrs else None
+                    w1 = read_accessor(gltf, binary, attrs['WEIGHTS_1'], acc_cache=acc_cache) if 'WEIGHTS_1' in attrs else None
+                    M_v = compute_lbs_matrices(joint_mats, j0, w0, j1, w1, len(xyz), eye4)
+                if M_v is not None:
+                    p = np.einsum('vij,vj->vi', M_v[:, :3, :3], xyz[:, :3]) + M_v[:, :3, 3]
+                else:
+                    p = xyz[:, :3].copy()
+            else:
+                p = xyz[:, :3]@world[:3,:3].T + world[:3,3]
             if not np.isfinite(p).all():
                 raise ValueError('Non-finite face positions')
             p[:,0] = CX+p[:,0]*SPAN/head_m
             p[:,1] = CY-(p[:,1]-chin_mm*.001)*SPAN/head_m
-            tri = extract_triangles(gltf,binary,prim,len(p))
+            tri = extract_triangles(gltf,binary,prim,len(p),acc_cache=acc_cache)
             if tri.size and tri.min()>=0 and tri.max()<len(p):
+                if M_v is not None:
+                    neg = np.linalg.det(M_v[tri[:, 0], :3, :3]) < 0.0
+                    if np.any(neg):
+                        tri = tri.copy()
+                        tri[neg] = tri[neg][:, [0, 2, 1]]
+                elif flip_winding:
+                    tri = tri[:, [0, 2, 1]]
                 groups[role].append(p[tri])
-    if not all(groups.values()):
+    need_eyes = any(s not in occlusions for s in SIDES)
+    if not groups['face'] or (need_eyes and (not groups['eye'] or not groups['lash'])):
         raise ValueError('Need Face, Eye_L/R and Brows_Lashes in the bare GLB')
-    face,eye,ink = [_depth(np.concatenate(groups[k])) for k in ('face','eye','lash')]
+    face,eye,ink = [
+        _depth(np.concatenate(groups[k])) if groups[k] else np.full((SIZE, SIZE), -np.inf)
+        for k in ('face','eye','lash')
+    ]
     out = {'skin':np.isfinite(face),'ink':ink>np.maximum(face,eye)}
     for side in SIDES:
+        if side in occlusions:
+            out[side] = None
+            continue
         half = (np.arange(SIZE)-CX)*sign(side)>0
         visible = largest_component((eye>np.maximum(face,ink)) & half)
         ys,xs = np.where(visible)
@@ -154,7 +255,11 @@ def project_model(gltf, binary, head_m, chin_mm, target):
         ends = sorted([lx.min(),lx.max()],reverse=side==SIDES[0])
         lash = [[int(x),float(np.median(ly[np.abs(lx-x)<=1]))] for x in ends]
         out[side] = dict(mask=visible,lash=lash)
-    for name,row in target['rows'].items():
+    rows = target.get('rows', {})
+    for name in BANDS:
+        if name not in rows:
+            out[name] = None
+    for name, row in rows.items():
         if not (0 <= row < SIZE):
             raise ValueError('Face slice missing or clipped: '+name)
         xs = np.flatnonzero(out['skin'][row])
@@ -192,7 +297,11 @@ def _iou(a,b):
 
 def compare(target,model):
     issues,eyes,widths = [],{},{}
+    blocked = target.get('occlusions',[])
     for side in SIDES:
+        if side in blocked:
+            eyes[side] = {'status': 'OCCLUDED'}
+            continue
         ref,cur = target[side],model[side]
         a,b = measure_eye(ref),measure_eye(cur)
         shift = np.subtract(a['center'],b['center'])
@@ -214,10 +323,10 @@ def compare(target,model):
         eyes[side] = dict(target=a,model=b,correct_out_px=float(shift[0]*sign(side)),
                           correct_down_px=float(shift[1]),**values)
     for name in BANDS:
-        a,b = target[name],model[name]
-        widths[name] = (b[1]-b[0])/(a[1]-a[0])-1
-        if abs(widths[name])>LIMITS['band_ratio']:
-            issues.append(f'[{name}] width {widths[name]:+.2%} (limit {LIMITS["band_ratio"]:.0%})')
-    blocked = target.get('occlusions',[])
-    return dict(status='REVIEW' if blocked else 'FAIL' if issues else 'PASS',eyes=eyes,width_delta=widths,
+        a, b = target.get(name), model.get(name)
+        if a is not None and b is not None:
+            widths[name] = (b[1]-b[0])/(a[1]-a[0])-1
+            if abs(widths[name])>LIMITS['band_ratio']:
+                issues.append(f'[{name}] width {widths[name]:+.2%} (limit {LIMITS["band_ratio"]:.0%})')
+    return dict(status='FAIL' if issues else 'REVIEW' if blocked else 'PASS',eyes=eyes,width_delta=widths,
                 failures=issues,warnings=['Occluded: '+k for k in blocked],limits=LIMITS)

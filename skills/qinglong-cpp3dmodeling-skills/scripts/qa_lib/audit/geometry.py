@@ -10,6 +10,7 @@ from qa_lib.mesh_geom import (
     detect_body_head_neck_y,
     detect_face_chin_y,
     extract_open_boundary_loops,
+    has_body_torso_stack,
     point_to_tris_min_mm,
     welded_mesh_components,
 )
@@ -18,6 +19,7 @@ _detect_body_head_neck_y = detect_body_head_neck_y
 from qa_lib.mesh_roles import (
     _NON_SKIN_MAT_EXCLUDE,
     is_animal_ear_name,
+    is_face_jaw_subpart_only,
     is_face_mesh_name,
     is_facial_skin_mesh_name,
     is_footwear_mesh_name,
@@ -142,24 +144,27 @@ def _audit_garment_cliff_spikes(mname, pos, idx, garment_cliff_spikes):
             garment_cliff_spikes.append((mname, n_sp, round(max_hz, 1)))
 
 
-def _crop_head_submesh(pos, nrm, idx):
-    """If a facial-skin primitive spans > 0.45 m (e.g. integrated Body_Head), crop vertices/faces strictly above neck_y."""
+def _crop_head_submesh_with_mask(pos, nrm, idx, is_body_mesh=False):
+    """Crop facial-skin primitives spanning > 0.45 m strictly above neck_y, also returning the vertex mask."""
     fin = np.all(np.isfinite(pos), axis=1)
     if int(np.sum(fin)) < 12:
-        return pos, nrm, idx
+        return pos, nrm, idx, None
     p_fin = pos[fin]
     ymin = float(p_fin[:, 1].min())
     ymax = float(p_fin[:, 1].max())
     raw_h = ymax - ymin
     if raw_h <= 0.45:
-        return pos, nrm, idx
+        return pos, nrm, idx, None
     neck_y = detect_body_head_neck_y(p_fin, ymin, raw_h)
     if neck_y is None:
+        if not is_body_mesh and not has_body_torso_stack(p_fin, ymin, raw_h):
+            return pos, nrm, idx, None
         neck_y = min(max(ymin + 0.78 * raw_h, ymax - 0.33), ymax - 0.28)
     keep_v = fin & (pos[:, 1] > neck_y)
     n_keep = int(np.sum(keep_v))
     if n_keep < 30:
-        return pos[:0], (nrm[:0] if nrm is not None else None), idx[:0]
+        empty_mask = np.zeros(len(pos), dtype=bool)
+        return pos[:0], (nrm[:0] if nrm is not None else None), idx[:0], empty_mask
     remap = np.full(len(pos), -1, dtype=np.int64)
     remap[keep_v] = np.arange(n_keep, dtype=np.int64)
     pos_c = pos[keep_v]
@@ -171,20 +176,63 @@ def _crop_head_submesh(pos, nrm, idx):
         idx_c = remap[idx_b[tri_keep]]
     else:
         idx_c = idx
+    return pos_c, nrm_c, idx_c, keep_v
+
+
+def _crop_head_submesh(pos, nrm, idx, is_body_mesh=False):
+    """If a facial-skin primitive spans > 0.45 m (e.g. integrated Body_Head), crop vertices/faces strictly above neck_y."""
+    pos_c, nrm_c, idx_c, _ = _crop_head_submesh_with_mask(pos, nrm, idx, is_body_mesh=is_body_mesh)
     return pos_c, nrm_c, idx_c
 
 
-def _audit_face_jaw_and_cheek(pos, nrm, idx, fwd_sign, stats):
-    """Audit lower-cheek/jaw concave pinch and welded cheek split-normal / geometric dihedral continuity."""
-    pos, nrm, idx = _crop_head_submesh(pos, nrm, idx)
-    det_face = detect_face_chin_y(pos, nrm, fwd_sign=fwd_sign)
-    if det_face is None:
-        return
-    chin_y, head_top_y, h_span, face_hw, x_mid, z_min, z_span, z_jaw_cut, ant = det_face
+def _hull_concavity_1d_mm(pts_vu):
+    """Max inward concavity (mm) of a 1D outer silhouette profile (v, u_outer) relative to its upper convex hull."""
+    arr = np.asarray(pts_vu, dtype=np.float64)
+    hull = []
+    for vv, uv in arr:
+        while len(hull) >= 2:
+            y1, u1 = hull[-2]
+            y2, u2 = hull[-1]
+            if (y2 - y1) * (uv - u1) - (u2 - u1) * (vv - y1) >= 0.0:
+                hull.pop()
+            else:
+                break
+        hull.append((vv, uv))
+    hy = np.array([h[0] for h in hull], dtype=np.float64)
+    hu = np.array([h[1] for h in hull], dtype=np.float64)
+    uh = np.interp(arr[:, 0], hy, hu)
+    return float(np.max((uh - arr[:, 1]) * 1000.0))
+
+
+def _measure_face_jaw_and_oblique_cheek(pos, nrm, fwd_sign, fixed_det_face=None):
+    """Measure frontal lower-jaw pinch (mm) and 3D high-angle oblique cheek hollow (mm)."""
+    if fixed_det_face is None:
+        det_face = detect_face_chin_y(pos, nrm, fwd_sign=fwd_sign)
+        if det_face is None:
+            return None
+        chin_y, head_top_y, h_span, face_hw, x_mid, z_min, z_span, z_jaw_cut, ant = det_face
+    else:
+        chin_y, head_top_y, h_span, face_hw, x_mid, z_min, z_span, z_jaw_cut, _ = fixed_det_face
+        fin_m = np.all(np.isfinite(pos), axis=1) & np.all(np.isfinite(nrm), axis=1)
+        if int(np.sum(fin_m)) < 12:
+            return None
+        p_m = pos[fin_m]
+        n_m = nrm[fin_m]
+        fs_m = 1.0 if float(fwd_sign) >= 0.0 else -1.0
+        pz_m = p_m[:, 2] * fs_m
+        nz_m = n_m[:, 2] * fs_m
+        ant = p_m[(nz_m > 0.15) & (pz_m > z_jaw_cut)]
+        if len(ant) < 12:
+            ant = p_m[nz_m > 0.2]
+        if len(ant) < 12:
+            return None
+        det_face = (chin_y, head_top_y, h_span, face_hw, x_mid, z_min, z_span, z_jaw_cut, ant)
+    hw_eff = max(face_hw, 0.03)
     # Cap jaw-pinch scan at 0.27*h_span & within 0.88*face_hw so wide chibi ear rims don't false-trigger
-    ant_jaw = ant[np.abs(ant[:, 0] - x_mid) <= 0.88 * max(face_hw, 0.03)]
+    ant_jaw = ant[np.abs(ant[:, 0] - x_mid) <= 0.88 * hw_eff]
     ys = np.linspace(chin_y + h_span * 0.05, chin_y + h_span * 0.27, 10)
     band_tol = max(0.0018, 0.019 * h_span)
+    jaw_pinch_mm = 0.0
     for side_sign in (1.0, -1.0):
         pts_yx = []
         for yc in ys:
@@ -192,21 +240,205 @@ def _audit_face_jaw_and_cheek(pos, nrm, idx, fwd_sign, stats):
             if len(band) > 0:
                 pts_yx.append((yc, float(((band[:, 0] - x_mid) * side_sign).max())))
         if len(pts_yx) >= 5:
-            arr = np.array(pts_yx)
-            hull = []
-            for yv, xv in arr:
-                while len(hull) >= 2:
-                    y1, x1 = hull[-2]
-                    y2, x2 = hull[-1]
-                    if (y2 - y1) * (xv - x1) - (x2 - x1) * (yv - y1) >= 0:
-                        hull.pop()
-                    else:
-                        break
-                hull.append((yv, xv))
-            hy = np.array([h[0] for h in hull])
-            hx = np.array([h[1] for h in hull])
-            xh = np.interp(arr[:, 0], hy, hx)
-            stats["face_jaw_pinch_mm"] = max(stats["face_jaw_pinch_mm"], float(np.max((xh - arr[:, 1]) * 1000.0)))
+            jaw_pinch_mm = max(jaw_pinch_mm, _hull_concavity_1d_mm(pts_yx))
+
+    # High-angle 3D oblique cheek hollow across 4 downward oblique views:
+    # yaw_deg in (-45, -35, +35, +45) combined with pitch_deg = +35 deg (looking down from 35 deg above).
+    oblique_hollow_mm = 0.0
+    fin = np.all(np.isfinite(pos), axis=1) & np.all(np.isfinite(nrm), axis=1)
+    if int(np.sum(fin)) >= 24:
+        p = pos[fin]
+        n = nrm[fin]
+        fs = 1.0 if float(fwd_sign) >= 0.0 else -1.0
+        px = p[:, 0] - x_mid
+        py = p[:, 1] - chin_y
+        pz_f = p[:, 2] * fs
+        pz = pz_f - (z_min + 0.5 * z_span)
+        nx, ny, nz = n[:, 0], n[:, 1], n[:, 2] * fs
+        # Exclude inner mouth/oral cavity back-faces (nz <= 0.15 or behind z_jaw_cut) and extreme ear rims (> 0.88*hw_eff)
+        base_ant = (
+            (nz > 0.15)
+            & (pz_f > z_jaw_cut)
+            & (np.abs(px) <= 0.88 * hw_eff)
+            & (py >= 0.02 * h_span)
+            & (py <= 0.52 * h_span)
+        )
+        if int(np.sum(base_ant)) >= 24:
+            px_b, py_b, pz_b = px[base_ant], py[base_ant], pz[base_ant]
+            nx_b, ny_b, nz_b = nx[base_ant], ny[base_ant], nz[base_ant]
+            y_rel_b = py_b / h_span
+            # Smooth sagittal nose exclusion ramp across y_rel_b = 0.16..0.23 (avoids hard step at 0.19 while
+            # excluding nose tip/wings out to 0.26*hw_eff, strictly medial to the 0.30*hw_eff cheek ROI)
+            nose_t = np.clip((y_rel_b - 0.16) / (0.23 - 0.16), 0.0, 1.0)
+            x_distal_min = (0.04 + (0.26 - 0.04) * nose_t) * hw_eff
+            pitch_rad = math.radians(35.0)
+            cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+            for yaw_deg in (-45.0, -35.0, 35.0, 45.0):
+                # Camera at yaw_deg (>0 on +X side -> distal outer cheek silhouette is -X; <0 on -X -> distal is +X)
+                distal_sign = -1.0 if yaw_deg > 0.0 else 1.0
+                ca = math.cos(math.radians(abs(yaw_deg)))
+                sa = math.sin(math.radians(abs(yaw_deg)))
+                # Orthonormal 2D screen basis (u_horiz pointing outward toward distal cheek, v_vert pointing screen-up)
+                ux, uz = distal_sign * ca, sa
+                vx, vy, vz = distal_sign * sa * sp, cp, -ca * sp
+                vcx, vcy, vcz = -distal_sign * sa * cp, sp, ca * cp
+
+                x_distal = px_b * distal_sign
+                n_dot_cam = nx_b * vcx + ny_b * vcy + nz_b * vcz
+                m_view = (x_distal >= x_distal_min) & (n_dot_cam >= -0.15)
+                if int(np.sum(m_view)) < 16:
+                    continue
+                u_scr = px_b[m_view] * ux + pz_b[m_view] * uz
+                v_scr = px_b[m_view] * vx + py_b[m_view] * vy + pz_b[m_view] * vz
+                yw_v = py_b[m_view]
+
+                # Anchor 12 screen-v bands from lower jaw (0.06*h_span) up to sub-orbital/malar (0.42*h_span),
+                # strictly below eye socket depressions so orbital cavities are not mistaken for sunken cheeks.
+                in_cheek_y = (yw_v >= 0.06 * h_span) & (yw_v <= 0.42 * h_span)
+                if int(np.sum(in_cheek_y)) < 12:
+                    continue
+                low_m = (yw_v >= 0.05 * h_span) & (yw_v <= 0.12 * h_span)
+                high_m = (yw_v >= 0.36 * h_span) & (yw_v <= 0.43 * h_span)
+                if np.any(low_m) and np.any(high_m):
+                    u_low_top = float(np.percentile(u_scr[low_m], 85))
+                    u_high_top = float(np.percentile(u_scr[high_m], 85))
+                    v_lo = float(np.median(v_scr[low_m][u_scr[low_m] >= u_low_top]))
+                    v_hi = float(np.median(v_scr[high_m][u_scr[high_m] >= u_high_top]))
+                else:
+                    v_lo = float(np.percentile(v_scr[in_cheek_y], 4))
+                    v_hi = float(np.percentile(v_scr[in_cheek_y], 96))
+                if v_hi - v_lo < 0.12 * h_span:
+                    continue
+
+                v_bands = np.linspace(v_lo, v_hi, 12)
+                v_tol = max(0.0018, (v_hi - v_lo) / 15.0)
+                sub_orb = yw_v <= 0.44 * h_span
+                u_sub = u_scr[sub_orb]
+                v_sub = v_scr[sub_orb]
+                pts_vu = []
+                for vc in v_bands:
+                    bm = np.abs(v_sub - vc) < v_tol
+                    if np.any(bm):
+                        pts_vu.append((float(vc), float(u_sub[bm].max())))
+                if len(pts_vu) >= 6:
+                    oblique_hollow_mm = max(oblique_hollow_mm, _hull_concavity_1d_mm(pts_vu))
+
+    return jaw_pinch_mm, oblique_hollow_mm, det_face
+
+
+def _collect_smile_speech_morph_candidates(expr_deltas, n_verts):
+    """Extract valid world-space position deltas (shape (n_verts, 3)) for smile (EA_happy*) and speech (EA_aa) morphs."""
+    if not isinstance(expr_deltas, dict) or not expr_deltas or n_verts <= 0:
+        return []
+    valid = {}
+    for k, arr in expr_deltas.items():
+        if arr is None:
+            continue
+        a = np.asarray(arr, dtype=np.float64)
+        if a.shape == (n_verts, 3) and np.all(np.isfinite(a)) and float(np.max(np.abs(a))) >= 1e-7:
+            valid[str(k)] = a
+    if not valid:
+        return []
+    cands = []
+    for k in ("EA_happy", "happy", "EA_happy_mouth", "EA_aa", "aa"):
+        if k in valid:
+            cands.append(valid[k])
+    if "EA_happy_mouth" in valid and "EA_happy_eye" in valid:
+        comb = valid["EA_happy_mouth"] + valid["EA_happy_eye"]
+        if "EA_brow_happy" in valid:
+            comb = comb + valid["EA_brow_happy"]
+        cands.append(comb)
+    return cands
+
+
+def _recompute_morphed_normals(pos_rest, nrm_rest, pos_morphed, idx):
+    """Recompute welded morphed vertex normals while preserving authored rest normal orientation on unmoved regions."""
+    if nrm_rest is None or idx is None or len(idx) == 0 or len(pos_rest) < 3:
+        return nrm_rest
+    in_b = np.all((idx >= 0) & (idx < len(pos_rest)), axis=1)
+    ia = idx[in_b]
+    if len(ia) == 0:
+        return nrm_rest
+    fin_v = (
+        np.all(np.isfinite(pos_rest), axis=1)
+        & np.all(np.isfinite(pos_morphed), axis=1)
+        & np.all(np.isfinite(nrm_rest), axis=1)
+    )
+    ia = ia[fin_v[ia[:, 0]] & fin_v[ia[:, 1]] & fin_v[ia[:, 2]]]
+    if len(ia) == 0:
+        return nrm_rest
+
+    fn_r = np.cross(pos_rest[ia[:, 1]] - pos_rest[ia[:, 0]], pos_rest[ia[:, 2]] - pos_rest[ia[:, 0]])
+    nr_sum = nrm_rest[ia[:, 0]] + nrm_rest[ia[:, 1]] + nrm_rest[ia[:, 2]]
+    tri_sign = np.where(np.einsum("ij,ij->i", fn_r, nr_sum) < 0.0, -1.0, 1.0)[:, None]
+    fn_r = fn_r * tri_sign
+    fn_m = np.cross(pos_morphed[ia[:, 1]] - pos_morphed[ia[:, 0]], pos_morphed[ia[:, 2]] - pos_morphed[ia[:, 0]]) * tri_sign
+
+    p_fin = pos_rest[fin_v]
+    if len(p_fin) > 0 and float(np.max(np.abs(p_fin))) < 1e12:
+        q = np.zeros((len(pos_rest), 3), dtype=np.int64)
+        q[fin_v] = np.round(p_fin * 1e6).astype(np.int64)
+        _, inv = np.unique(q, axis=0, return_inverse=True)
+    else:
+        inv = np.arange(len(pos_rest), dtype=np.int64)
+    nw = int(inv.max()) + 1
+    acc_r = np.zeros((nw, 3), dtype=np.float64)
+    acc_m = np.zeros((nw, 3), dtype=np.float64)
+    for corner in range(3):
+        wi = inv[ia[:, corner]]
+        np.add.at(acc_r, wi, fn_r)
+        np.add.at(acc_m, wi, fn_m)
+    vn_r = acc_r[inv]
+    vn_m = acc_m[inv]
+    len_r = np.linalg.norm(vn_r, axis=1, keepdims=True)
+    len_m = np.linalg.norm(vn_m, axis=1, keepdims=True)
+    valid = (len_r[:, 0] > 1e-12) & (len_m[:, 0] > 1e-12) & fin_v
+    if not np.any(valid):
+        return nrm_rest
+
+    out = nrm_rest.copy()
+    a = vn_r[valid] / len_r[valid]
+    b = vn_m[valid] / len_m[valid]
+    v = nrm_rest[valid]
+    v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+    c = np.einsum("ij,ij->i", a, b)
+    k = np.cross(a, b)
+    k_dot_v = np.einsum("ij,ij->i", k, v)
+    safe = c > -0.9999
+    denom = np.where(safe, 1.0 + c, 1.0)
+    rot_v = c[:, None] * v + np.cross(k, v) + (k_dot_v / denom)[:, None] * k
+    rot_v = np.where(safe[:, None], rot_v, b)
+    out[valid] = rot_v / np.maximum(np.linalg.norm(rot_v, axis=1, keepdims=True), 1e-12)
+    return out
+
+
+def _audit_face_jaw_and_cheek(pos, nrm, idx, fwd_sign, stats, expr_deltas=None, is_body_mesh=False):
+    """Audit lower-cheek/jaw concave pinch, 3D oblique cheek hollow, expression collapse, and cheek normal continuity."""
+    orig_n = len(pos)
+    pos, nrm, idx, keep_v = _crop_head_submesh_with_mask(pos, nrm, idx, is_body_mesh=is_body_mesh)
+    meas = _measure_face_jaw_and_oblique_cheek(pos, nrm, fwd_sign)
+    if meas is None:
+        return
+    base_jaw_mm, base_oblique_mm, det_face = meas
+    chin_y, head_top_y, h_span, face_hw, x_mid, z_min, z_span, z_jaw_cut, ant = det_face
+    stats["face_jaw_pinch_mm"] = max(stats.get("face_jaw_pinch_mm", 0.0), base_jaw_mm)
+    stats["face_oblique_cheek_hollow_mm"] = max(stats.get("face_oblique_cheek_hollow_mm", 0.0), base_oblique_mm)
+
+    for delta_full in _collect_smile_speech_morph_candidates(expr_deltas, orig_n):
+        delta_c = delta_full[keep_v] if keep_v is not None else delta_full
+        if len(delta_c) != len(pos) or len(pos) < 30:
+            continue
+        pos_m = pos + delta_c
+        nrm_m = _recompute_morphed_normals(pos, nrm, pos_m, idx)
+        expr_meas = _measure_face_jaw_and_oblique_cheek(pos_m, nrm_m, fwd_sign, fixed_det_face=det_face)
+        if expr_meas is None:
+            continue
+        expr_jaw_mm, expr_oblique_mm, _ = expr_meas
+        worsen_mm = max(0.0, expr_oblique_mm - base_oblique_mm, expr_jaw_mm - base_jaw_mm)
+        stats["face_expr_cheek_hollow_delta_mm"] = max(
+            stats.get("face_expr_cheek_hollow_delta_mm", 0.0),
+            worsen_mm,
+        )
 
     fin_v = np.all(np.isfinite(pos), axis=1) & np.all(np.isfinite(nrm), axis=1)
     if not (np.all(fin_v) and len(idx) > 0):
@@ -615,6 +847,8 @@ def audit_world_geometry(world_prims, height_m, global_min, fwd_sign, has_head_b
     garment_cliff_spikes = []
     face_stats = {
         "face_jaw_pinch_mm": 0.0,
+        "face_oblique_cheek_hollow_mm": 0.0,
+        "face_expr_cheek_hollow_delta_mm": 0.0,
         "face_cheek_norm_max_deg": 0.0,
         "face_cheek_norm_p95_deg": 0.0,
         "face_cheek_crease_edges": 0,
@@ -631,6 +865,54 @@ def audit_world_geometry(world_prims, height_m, global_min, fwd_sign, has_head_b
     face_skin_tris = []
     face_skin_meshes_raw = []
     body_skin_meshes_raw = []
+    face_jaw_groups = {}
+    face_jaw_excluded_groups = {}
+    body_jaw_fallback_groups = {}
+    body_jaw_excluded_groups = {}
+
+    def _mesh_group_key(wp_item):
+        if "inst_id" in wp_item and wp_item["inst_id"] is not None:
+            return ("inst", wp_item["inst_id"])
+        if "mi" in wp_item and wp_item["mi"] is not None:
+            return ("mi", wp_item["mi"])
+        return ("mname", wp_item["mname"])
+
+    def _collect_wp_expr_deltas(wp_item):
+        wp_expr = {}
+        for dkey in ("blink_deltas", "expr_deltas", "morph_deltas", "face_morph_deltas"):
+            sub_d = wp_item.get(dkey)
+            if isinstance(sub_d, dict):
+                wp_expr.update(sub_d)
+        return wp_expr
+
+    def _merge_prim_group(items):
+        if len(items) == 1:
+            it = items[0]
+            return it["pos"], it["nrm"], it["idx"], (it["expr_deltas"] or None), it["is_body"]
+        m_pos = np.vstack([it["pos"] for it in items])
+        m_nrm = np.vstack([it["nrm"] for it in items])
+        idx_parts = []
+        v_off = 0
+        all_dkeys = set()
+        for it in items:
+            idx_parts.append(it["idx"] + v_off)
+            v_off += len(it["pos"])
+            all_dkeys.update(it["expr_deltas"].keys())
+        m_idx = np.vstack(idx_parts)
+        m_deltas = {}
+        for dk in all_dkeys:
+            d_parts = []
+            any_nz = False
+            for it in items:
+                arr = it["expr_deltas"].get(dk)
+                if arr is not None and arr.shape == it["pos"].shape:
+                    d_parts.append(arr)
+                    any_nz = True
+                else:
+                    d_parts.append(np.zeros_like(it["pos"]))
+            if any_nz:
+                m_deltas[dk] = np.vstack(d_parts)
+        return m_pos, m_nrm, m_idx, (m_deltas or None), any(it["is_body"] for it in items)
 
     for wp in world_prims:
         mname = wp["mname"]
@@ -673,12 +955,31 @@ def audit_world_geometry(world_prims, height_m, global_min, fwd_sign, has_head_b
         ):
             _audit_garment_cliff_spikes(mname, pos, idx, garment_cliff_spikes)
 
-        if is_facial_skin_mesh_name(mname) and not is_out:
-            mat_toks_f = set(tokenize_name(mat_name or ""))
-            is_body_only_mat = wp["m_is_body"] and ("body" in mat_toks_f) and not (mat_toks_f & {"face", "head"})
-            if not (mat_toks_f & _NON_SKIN_MAT_EXCLUDE) and not is_body_only_mat:
+        mat_toks = set(tokenize_name(mat_name or ""))
+        is_face_mesh = is_facial_skin_mesh_name(mname)
+        is_body_face_mat = (
+            bool(wp["m_is_body"])
+            and (not is_face_mesh)
+            and bool(mat_toks & {"face", "head"})
+            and not (mat_toks & _NON_SKIN_MAT_EXCLUDE)
+        )
+        if (is_face_mesh or is_body_face_mat) and not is_out:
+            is_body_only_mat = wp["m_is_body"] and ("body" in mat_toks) and not (mat_toks & {"face", "head"})
+            is_decal_sub = bool((m_tokens | mat_toks) & {"blush", "decal", "decals", "sticker", "stickers"})
+            if not (mat_toks & _NON_SKIN_MAT_EXCLUDE) and not is_body_only_mat and not is_decal_sub:
                 if nrm is not None:
-                    _audit_face_jaw_and_cheek(pos, nrm, idx, fwd_sign, face_stats)
+                    gkey = _mesh_group_key(wp)
+                    prim_entry = {
+                        "pos": pos,
+                        "nrm": nrm,
+                        "idx": idx,
+                        "expr_deltas": _collect_wp_expr_deltas(wp),
+                        "is_body": bool(wp["m_is_body"]),
+                    }
+                    if not is_face_jaw_subpart_only(mname if is_face_mesh else "", mat_name):
+                        face_jaw_groups.setdefault(gkey, []).append(prim_entry)
+                    else:
+                        face_jaw_excluded_groups.setdefault(gkey, []).append(prim_entry)
                 fin_fs = np.all(np.isfinite(pos), axis=1)
                 if np.any(fin_fs):
                     face_skin_pts.append(pos[fin_fs])
@@ -689,13 +990,70 @@ def audit_world_geometry(world_prims, height_m, global_min, fwd_sign, has_head_b
                         if not wp["m_is_body"]:
                             face_skin_meshes_raw.append((pos, idx))
         if wp["m_is_body"] and not is_out and len(idx) > 0:
-            mat_toks_b = set(tokenize_name(mat_name or ""))
-            if not (mat_toks_b & _NON_SKIN_MAT_EXCLUDE):
-                body_skin_meshes_raw.append((pos, idx))
+            if not (mat_toks & _NON_SKIN_MAT_EXCLUDE):
+                if not is_body_face_mat:
+                    body_skin_meshes_raw.append((pos, idx))
+                is_body_decal = bool((m_tokens | mat_toks) & {"blush", "decal", "decals", "sticker", "stickers"})
+                if nrm is not None and not is_body_decal:
+                    gkey = _mesh_group_key(wp)
+                    prim_entry_b = {
+                        "pos": pos,
+                        "nrm": nrm,
+                        "idx": idx,
+                        "expr_deltas": _collect_wp_expr_deltas(wp),
+                        "is_body": True,
+                    }
+                    if not is_face_jaw_subpart_only("", mat_name):
+                        body_jaw_fallback_groups.setdefault(gkey, []).append(prim_entry_b)
+                    else:
+                        body_jaw_excluded_groups.setdefault(gkey, []).append(prim_entry_b)
         if is_lash_mesh_name(mname) and not is_out:
             fin_ls = np.all(np.isfinite(pos), axis=1)
             if np.any(fin_ls):
                 lash_pts.append(pos[fin_ls])
+
+    for gkey, fb_grp in face_jaw_excluded_groups.items():
+        if gkey not in face_jaw_groups:
+            face_jaw_groups[gkey] = fb_grp
+    for gkey, fb_grp in body_jaw_excluded_groups.items():
+        if gkey not in body_jaw_fallback_groups:
+            body_jaw_fallback_groups[gkey] = fb_grp
+
+    for grp in face_jaw_groups.values():
+        g_pos, g_nrm, g_idx, g_deltas, g_is_body = _merge_prim_group(grp)
+        _audit_face_jaw_and_cheek(
+            g_pos, g_nrm, g_idx, fwd_sign, face_stats,
+            expr_deltas=g_deltas, is_body_mesh=g_is_body,
+        )
+
+    if not face_jaw_groups and not sep_face_skin_pts and body_jaw_fallback_groups:
+        for grp in body_jaw_fallback_groups.values():
+            g_pos, g_nrm, g_idx, g_deltas, _ = _merge_prim_group(grp)
+            fin_b = np.all(np.isfinite(g_pos), axis=1)
+            if int(np.sum(fin_b)) < 30:
+                continue
+            p_fb = g_pos[fin_b]
+            ymin_b, ymax_b = float(p_fb[:, 1].min()), float(p_fb[:, 1].max())
+            raw_h_b = ymax_b - ymin_b
+            if raw_h_b <= 0.45:
+                continue
+            neck_y_b = detect_body_head_neck_y(p_fb, ymin_b, raw_h_b)
+            extends_to_top = (
+                has_head_bone is True
+                and height_m > 0.45
+                and ymax_b >= float(global_min[1]) + 0.92 * float(height_m)
+            )
+            if neck_y_b is not None or extends_to_top:
+                _audit_face_jaw_and_cheek(
+                    g_pos, g_nrm, g_idx, fwd_sign, face_stats,
+                    expr_deltas=g_deltas, is_body_mesh=True,
+                )
+                if not face_skin_pts:
+                    pos_hc, _, idx_hc = _crop_head_submesh(g_pos, g_nrm, g_idx, is_body_mesh=True)
+                    if len(pos_hc) > 0 and np.all(np.isfinite(pos_hc)):
+                        face_skin_pts.append(pos_hc)
+                        if len(idx_hc) > 0:
+                            face_skin_tris.append((pos_hc[idx_hc[:, 0]], pos_hc[idx_hc[:, 1]], pos_hc[idx_hc[:, 2]]))
 
     lash_face_min_mm, lash_face_median_mm = _audit_lash_proximity(lash_pts, face_skin_pts, face_skin_tris)
     neck_seam_max_mm, neck_seam_p95_mm = _audit_neck_seam(face_skin_meshes_raw, body_skin_meshes_raw, sep_face_skin_pts)

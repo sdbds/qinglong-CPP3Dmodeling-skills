@@ -56,9 +56,10 @@ export function status(key, label) {
   return badge;
 }
 export function showDialog(title, content) {
+  const dlg=$('#dialog');
   $('#dialogTitle').textContent=title;
   $('#dialogContent').replaceChildren(content);
-  $('#dialog').showModal();
+  if (!dlg.open) dlg.showModal();
 }
 let timer;
 export function notify(msg) {

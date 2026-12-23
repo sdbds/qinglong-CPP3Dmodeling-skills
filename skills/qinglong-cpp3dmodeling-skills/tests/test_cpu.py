@@ -155,16 +155,16 @@ class CpuTests(unittest.TestCase):
             if stage == 3:
                 evidence = report["clayNormals"]
                 self.assertEqual(evidence["modelSha256"], hashlib.sha256(model.read_bytes()).hexdigest())
-                self.assertEqual(len(evidence["views"]), 8)
+                self.assertEqual(len(evidence["views"]), 4)
                 for view, digest in evidence["views"].items():
+                    self.assertTrue(view.startswith("head_"))
                     normal = out / "normals" / f"{view}.png"
                     self.assertEqual(hashlib.sha256(normal.read_bytes()).hexdigest(), digest)
                     with Image.open(normal) as image:
                         self.assertEqual(image.size, (1024, 1024))
-                        if view.startswith("body_"):
-                            # The center of the test ellipsoid faces each camera, not a world-space axis.
-                            r, g, b = image.getpixel((512, 512))[:3]
-                            self.assertTrue(abs(r - 128) < 12 and abs(g - 128) < 12 and b > 248)
+                        # The center of the 0.30 m test ellipsoid faces each head camera, not a world-space axis.
+                        r, g, b = image.getpixel((512, 512))[:3]
+                        self.assertTrue(abs(r - 128) < 12 and abs(g - 128) < 12 and b > 248)
             images = list(out.glob("*.png"))
             self.assertTrue(images)
             for picture in images:

@@ -1,9 +1,11 @@
-"""Stage 2.5: estimate camera-space normals from the concept and eight approved views."""
+"""Stage 2.5: estimate camera-space normals from the concept and four approved head views."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -15,8 +17,7 @@ from qa_lib.reports import diagnostic, report_outputs, report_path
 OUT = Path("build/qa/stage2_5")
 REPORT = OUT / "normal_report.json"
 SHEET = "normal_review.png"
-NAMES = ("source", "head_front", "body_front", "head_left", "head_right", "head_back",
-         "body_left", "body_right", "body_back")
+NAMES = ("source", "head_front", "head_left", "head_right", "head_back")
 MODEL = Path("build/models/normal-model-vitb16_384.onnx")
 MODEL_SHA256 = "3d37ecc812b6b50a09c514f3c8c8ad95da5cd6ae9b68c425bc52f1c9cd78c344"
 
@@ -24,6 +25,18 @@ MODEL_SHA256 = "3d37ecc812b6b50a09c514f3c8c8ad95da5cd6ae9b68c425bc52f1c9cd78c344
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def replace_file(src, dst):
+    src, dst = Path(src), Path(dst)
+    for attempt in range(8):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.02 + 0.005 * attempt)
 
 
 def load_model(path):
@@ -114,7 +127,8 @@ def prepare(args, inputs, supplied, temp):
         method = {"model": "DAViD Base surface normals", "sha256": MODEL_SHA256}
 
     size, header = 320, 36
-    sheet = Image.new("RGB", (6 * size, 3 * (size + header)), "white")
+    rows = (len(NAMES) + 2) // 3
+    sheet = Image.new("RGB", (6 * size, rows * (size + header)), "white")
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.load_default(size=18)
     outputs = artifacts(temp)
@@ -136,7 +150,7 @@ def prepare(args, inputs, supplied, temp):
               "input_sha256": signature, "output_sha256": fingerprints(outputs)}
     (OUT / "normals").mkdir(exist_ok=True)
     for path in outputs.values():
-        path.replace(OUT / path.relative_to(temp))
+        replace_file(path, OUT / path.relative_to(temp))
     return report
 
 
@@ -166,10 +180,13 @@ def main():
     args = parser.parse_args()
     inputs = reference_inputs(args.source, args.views_dir)
     supplied = {n: args.normals_dir / f"{n}.png" for n in NAMES} if args.normals_dir else {}
-    files = [*inputs.values(), *supplied.values(), args.model or MODEL]
+    files = [*inputs.values(), *supplied.values()]
+    if not args.normals_dir:
+        files.append(args.model or MODEL)
     root = OUT.resolve()
-    if (any(p.resolve().is_relative_to(root) for p in files)
-            or (OUT / "normals").resolve() != root / "normals"):
+    if (root != Path.cwd().resolve() / OUT
+            or (OUT / "normals").resolve() != root / "normals"
+            or any(p.resolve().is_relative_to(root) for p in files)):
         parser.error("Keep the reference inputs separate from the Stage 2.5 outputs")
     try:
         if args.check:

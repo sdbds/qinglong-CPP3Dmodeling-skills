@@ -6,7 +6,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { MToonMaterial, MToonMaterialLoaderPlugin, VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
 import { bindMToonTangents } from '../skills/qinglong-cpp3dmodeling-skills/scripts/mtoon_tangents.mjs';
-import { resolveMeshHairSegment, normTokens } from './vendor/hair.mjs';
+import { resolveMeshHairSegment, normTokens, isGenericMeshName } from './vendor/hair.mjs';
 import { expressionAt, poseAt, resetPose, sequence } from './poses.mjs';
 
 const ALL_HAIR = ['base', 'front', 'side', 'back', 'top'];
@@ -14,7 +14,50 @@ const vec = (...xyz) => new THREE.Vector3(...xyz);
 const rad = THREE.MathUtils.degToRad;
 const list = v => Array.isArray(v) ? v : [v];
 const DEFAULT_LIGHT = -28;
+const OBLIQUE_ANGLES = [[40, 35], [-40, 35], [0, 35], [45, 45]];
+const FACE_MESH_RE = /^(?:head|face|base_head|face_skin|head_skin)(?:_\d+)?$/;
+const FACE_MAT_RE = /^(?:(?:mat|material|mtl)_)?(?:head|face|base_head|face_skin|head_skin|face_eyes)(?:_(?:mat|material|mtl))?(?:_(?:pbr|mtoon))?(?:_\d+)?$/;
+const FACE_SUBMAT_RE = /^(?:(?:mat|material|mtl)_)?(?:head|face|base_head|face_skin|head_skin|face_eyes|eyes?|eye_?(?:l|r|balls?|lids?|lash(?:es)?|brows?|liners?|shadows?)|iris(?:es)?|pupils?|sclera|corneas?|brows?|lash(?:es)?|brows?_lash(?:es)?|mouth|mouth_?inner|teeth|tongue|lips?|ears?(?:_[lr])?)(?:_(?:mat|material|mtl))?(?:_(?:pbr|mtoon))?(?:_\d+)?$/;
 const abort = () => new DOMException('Superseded by another model', 'AbortError');
+
+export function sanitizePngFilename(raw, fallback = 'avatar') {
+  let stem = String(raw ?? '')
+    .trim()
+    .replace(/\.png$/i, '')
+    .replace(/\.(?:vrm|glb|gltf)$/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '_')
+    .replace(/^\s+|[.\s]+$/g, '');
+  if (!stem) stem = fallback;
+  if (/^(?:con|prn|aux|nul|com[1-9\xb9\xb2\xb3]|lpt[1-9\xb9\xb2\xb3])(?:$|\.)/i.test(stem)) {
+    stem = `_${stem}`;
+  }
+  return `${stem}.png`;
+}
+
+export function triggerPngDownload(dataUrl, filename) {
+  if (!dataUrl || !filename || typeof document === 'undefined') return false;
+  const b64 = typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,')
+    ? dataUrl.slice('data:image/png;base64,'.length)
+    : (typeof dataUrl === 'string' ? (dataUrl.split(',')[1] || '') : '');
+  if (!b64 || b64.length === 0) return false;
+  let bytes;
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    bytes = Uint8Array.fromBase64(b64);
+  } else {
+    const bin = atob(b64);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  }
+  if (!bytes.byteLength) return false;
+  const safeName = sanitizePngFilename(filename);
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = safeName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return true;
+}
 
 // GLTFLoader already decoded the PBR maps. Keep them outside the MToon shader
 // parameters so both modes can share the exact texture coordinates and transforms.
@@ -116,6 +159,7 @@ function makeShots(box, face, vrm) {
   return {
     body: { center: vec(x, y - h * .012, z), h: h * 1.155, w: Math.max(sz.x, sz.z) * 1.12, yaw: 0, pitch: 1 },
     face: { center: focus, h: faceSpan, w: faceSpan * 1.03, yaw: 0, pitch: 0 },
+    oblique: { center: focus, h: faceSpan * 1.08, w: faceSpan * 1.1, yaw: 40, pitch: 35 },
     costume: { center: torso, h: h * .5, w: Math.max(h * .34, sz.x * .48), yaw: 12, pitch: 5 },
     shoes: { center: footCenter, h: h * .25, w: h * .27, yaw: 32, pitch: 21 },
     hand: { center: lh || center, h: h * .19, w: h * .21, yaw: 18, pitch: 12 },
@@ -156,7 +200,15 @@ function makeModel(data) {
         const geom = node.geometry;
         triangles += Math.floor((geom.index || geom.attributes.position).count / 3);
         if (segment) segments.add(segment);
-        if (!segment && /^(?:head|face|base_head|face_skin)(?:_\d+)?$/.test(normTokens(node.name))) {
+        const nonOutlineMats = mats.filter(m => m && !m.isOutline);
+        const isFaceNode = !segment && (
+          FACE_MESH_RE.test(normTokens(node.name)) ||
+          (isGenericMeshName(node.name) &&
+            nonOutlineMats.length > 0 &&
+            nonOutlineMats.some(m => FACE_MAT_RE.test(normTokens(m.name))) &&
+            nonOutlineMats.every(m => FACE_SUBMAT_RE.test(normTokens(m.name))))
+        );
+        if (isFaceNode) {
           face.expandByObject(node);
         }
       }
@@ -276,7 +328,7 @@ function makeRuler(model) {
   return group;
 }
 
-export async function createViewer(canvas, { onChange, onError, onRender } = {}) {
+export async function createViewer(canvas, { onChange, onError, onRender, onUserOrbit } = {}) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, preserveDrawingBuffer: true });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -314,7 +366,7 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
 
   let environment, model, pending, clipPending, disposed = false, contextLost = false;
   let request = 0, lastTick = 0, settleUntil = 0, internal = false, stepping = false;
-  let shader = 'toon', shot = 'body', light = DEFAULT_LIGHT, spin = false, wire = false, skeleton = false;
+  let shader = 'toon', shot = 'body', obliqueIdx = 0, manualOrbit = false, light = DEFAULT_LIGHT, spin = false, wire = false, skeleton = false;
   let hair = ALL_HAIR, demoState = null, demoHair = null, demoLight = null, demoWire = false;
   const wireMat = new THREE.MeshBasicMaterial({ color: 0x064956, wireframe: true, transparent: true, depthWrite: false, opacity: .58 });
   const prevPos = vec(), prevTarget = vec();
@@ -412,6 +464,7 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
     internal = true;
     const prevDamping = orbit.enableDamping;
     try {
+      if (state.shot && state.shot !== 'oblique') obliqueIdx = 0;
       shot = state.shot || shot;
       if (state.fitAspect > 0 && state.fitAspect !== fitAspect) {
         fitAspect = state.fitAspect;
@@ -430,19 +483,28 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
   }
   function shotView(name, { yaw, pitch, scale = 1, lift = 0 } = {}) {
     const s = model.shots[name] || model.shots.body;
+    const [obYaw, obPitch] = name === 'oblique' ? OBLIQUE_ANGLES[obliqueIdx] : [s.yaw, s.pitch];
     const target = s.center.clone();
     target.y += lift * model.size.y;
     const distance = s.h * scale / (2 * halfSpan);
-    const pos = vec().setFromSphericalCoords(distance, rad(90 - (pitch ?? s.pitch)), rad(yaw ?? s.yaw)).add(target);
+    const pos = vec().setFromSphericalCoords(distance, rad(90 - (pitch ?? obPitch)), rad(yaw ?? obYaw)).add(target);
     return { position: pos.toArray(), target: target.toArray(), shot: name, fitAspect: s.w / s.h };
   }
   function frame(name) {
+    obliqueIdx = name === 'oblique' && shot === 'oblique' && !manualOrbit
+      ? (obliqueIdx + 1) % OBLIQUE_ANGLES.length
+      : 0;
+    manualOrbit = false;
     shot = name;
     if (model) {
       setCamera(shotView(name));
       onChange?.(getCamera());
     }
   }
+  orbit.addEventListener('start', () => {
+    manualOrbit = true;
+    onUserOrbit?.();
+  });
   orbit.addEventListener('change', () => {
     if (stepping) return;
     if (!internal) onChange?.(getCamera());
@@ -548,7 +610,7 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
     if (name === 'skeleton' && !meta.bones || name === 'hair' && !meta.hair.length) return false;
     if (name === 'expressions') {
       if (!vrm?.expressionManager) return false;
-      const channels = options.expression?.split('+').map(s => s.split('@')[0]);
+      const channels = options.expression?.split('+').map(s => s.replace(/\([^)]*\)$/, '').split('@')[0]);
       if (channels?.some(s => !(vrm.lookAt && /^look(Up|Down|Left|Right)$/.test(s)) && !meta.expressions.includes(s))) return false;
       if (!channels && !meta.expressions.length) return false;
     }
@@ -576,7 +638,12 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
       resetPose(vrm);
       expressionAt(vrm, t, options.expression, meta.expressions);
       preset = 'face';
-      angle.yaw = options.yaw || 0;
+      const parsedYaw = Number(options.expression?.match(/\(([+-]?\d+(?:\.\d+)?)\)$/)?.[1]);
+      angle.yaw = options.yaw ?? (Number.isFinite(parsedYaw) ? parsedYaw : 0);
+      const nextShot = options.shot || preset;
+      if (demoState.yaw !== angle.yaw || demoState.shot !== nextShot) cameraMotion = true;
+      demoState.yaw = angle.yaw;
+      demoState.shot = nextShot;
     } else if (name === 'clip') {
       model.mixer.setTime(t * model.clip.duration * .99999);
       const hip = vrm.humanoid.getNormalizedBoneNode('hips');
@@ -630,8 +697,60 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
     light = DEFAULT_LIGHT;
     hair = ALL_HAIR;
     spin = wire = skeleton = false;
+    obliqueIdx = 0;
+    manualOrbit = false;
     frame('body');
     display();
+  }
+  function withTransparentFrame(captureFn) {
+    const gl = renderer.getContext?.();
+    if (!drawing() || !gl || gl.isContextLost() || !(canvas.width > 0 && canvas.height > 0)) return null;
+    const prevGround = ground.visible;
+    const prevOverlays = model.overlays.visible;
+    const prevClearColor = renderer.getClearColor(new THREE.Color());
+    const prevClearAlpha = renderer.getClearAlpha();
+    const keepOverlays = skeleton || demoState?.name === 'skeleton' || demoState?.name === 'proportions';
+    try {
+      ground.visible = false;
+      if (!keepOverlays) model.overlays.visible = false;
+      renderer.setClearColor(0x000000, 0);
+      const { center, size } = model;
+      const scale = Math.max(...size.toArray()) / 1.65;
+      const a = orbit.getAzimuthalAngle() + rad(demoLight ?? light);
+      key.position.set(3.65 * Math.sin(a), 2.55, 3.65 * Math.cos(a)).multiplyScalar(scale).add(center);
+      rim.position.set(-1.8 * Math.sin(a), .8, -2.7 * Math.cos(a)).multiplyScalar(scale).add(center);
+      if (model.rig?.visible && model.overlays.visible) {
+        model.root.updateMatrixWorld();
+        model.rig.updateRig();
+      }
+      renderer.clear(true, true, true);
+      renderer.render(scene, camera);
+      if (contextLost || gl.isContextLost()) return null;
+      return captureFn();
+    } finally {
+      ground.visible = prevGround;
+      model.overlays.visible = prevOverlays;
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+      if (!contextLost && !gl.isContextLost()) {
+        renderer.render(scene, camera);
+        onRender?.();
+      }
+    }
+  }
+  function snapshotPng(filename) {
+    const dataUrl = withTransparentFrame(() => {
+      const raw = canvas.toDataURL('image/png');
+      return raw && (raw.split(',')[1] || '').length > 0 ? raw : null;
+    });
+    if (filename && dataUrl) triggerPngDownload(dataUrl, filename);
+    return dataUrl;
+  }
+  function captureToContext(ctx, sx, sy, sw, sh, dx, dy, dw, dh) {
+    if (!ctx || !(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return false;
+    return Boolean(withTransparentFrame(() => {
+      ctx.drawImage(canvas, sx, sy, sw, sh, dx, dy, dw, dh);
+      return true;
+    }));
   }
 
   async function load(url) {
@@ -651,8 +770,13 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
       model = candidate;
       configure();
       scene.add(model.root, model.overlays);
-      if (restore) setCamera(before);
-      else setCamera(shotView(shot));
+      if (restore) {
+        setCamera(before);
+      } else {
+        obliqueIdx = 0;
+        manualOrbit = false;
+        setCamera(shotView(shot));
+      }
       display();
       model.vrm?.update(1 / 60);
       renderer.render(scene, camera);
@@ -728,7 +852,8 @@ export async function createViewer(canvas, { onChange, onError, onRender } = {})
     renderer.dispose();
   }
   return {
-    load, loadClip, dispose, reset, frame, demo, setCamera, getCamera, resize,
+    load, loadClip, dispose, reset, frame, demo, setCamera, getCamera, resize, snapshotPng, captureToContext,
+    markManualOrbit() { manualOrbit = true; },
     setMode(mode) { shader = mode; display(); },
     setWire(on) { wire = !!on; display(); },
     setSkeleton(on) { skeleton = !!on; display(); },

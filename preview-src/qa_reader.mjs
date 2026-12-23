@@ -221,11 +221,15 @@ function verifySteps(item, data, assets, version) {
       show('light', t(presets.stage4[2]));
       show('ortho', t('查看四个方向的无透视渲染图。'));
       show('perspective', t('使用不同观察角度和远近，检查立体轮廓。'));
+      show('oblique', t('从高角度斜俯视角观察面部的脸颊弧度、视线与高光位置。'));
     }
   }
   if (has('clay') || stage === 3) {
     steps.push(demo('wire', t('网格结构'), t(presets.clay[2])));
-    if (has('clay')) show('clay', t(presets.clay[2]));
+    if (has('clay')) {
+      show('clay', t(presets.clay[2]));
+      show('clayOblique', t('从高角度斜俯视角观察未着色面部的脸颊饱满度与发束轮廓。'));
+    }
   }
   if (has('strip')) show('strip', t('隐藏服装后，观察体型、四肢与脚部形态。'));
   if (has('ortho') && !has('stage4')) {

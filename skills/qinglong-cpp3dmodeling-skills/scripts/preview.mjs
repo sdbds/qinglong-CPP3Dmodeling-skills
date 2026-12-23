@@ -39,6 +39,10 @@ const ICON_SPECS = {
     ['rect', { x: '14', y: '4', width: '4', height: '16', rx: '1' }],
     ['rect', { x: '6', y: '4', width: '4', height: '16', rx: '1' }],
   ],
+  camera: [
+    ['path', { d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z' }],
+    ['circle', { cx: '12', cy: '13', r: '3' }],
+  ],
 };
 
 function svgIcon(name) {
@@ -400,9 +404,10 @@ async function start() {
   try {
     $('h1').prepend(svgIcon('box'));
     $('label').prepend(svgIcon('sun'));
+    $('#snapPng')?.append(svgIcon('camera'));
     $('#reset').append(svgIcon('rotateCcw'));
 
-    const renderer = new THREE.WebGLRenderer({ canvas: $('canvas'), antialias: true, preserveDrawingBuffer: true });
+    const renderer = new THREE.WebGLRenderer({ canvas: $('canvas'), alpha: true, antialias: true, preserveDrawingBuffer: true });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.02;
@@ -704,18 +709,35 @@ async function start() {
     const nonHairBox = new THREE.Box3();
     const nonFaceRe = /(?:^|[^a-z])(hairs?|hair_?inner|hair_?tails?|bangs|fringe|ahoge|pony_?tails?|twin_?tails?|pig_?tails?|side_?tails?|braids?|side_?burns?|cheek_?locks?|side_?locks?|fore_?locks?|odangos?|curls?|canopy|strands?|wisps?|cards?|flyaways?|(?:cat|neko|bunny|fox|kitsune|wolf)_?ears?_(?:peaks?|tufts?)|hats?|berets?|helmets?|hoods?|(?<!(?:knee|shoulder|elbow|toe|heel|shoe|boot|hub|end|joint)_)caps?|crowns?|tiaras?|veils?|head_?bands?|hair_?bands?|head_?wear|head_?dress(?:es)?|head_?scar(?:f|ves)|head_?wraps?|head_?gear|head_?pieces?|head_?phones?|head_?sets?|head_?ribbons?|head_?bows?|head_?ornaments?|face_?masks?|glasses|goggles|eye_?wear|eye_?patch(?:es)?|hair_?pins?|hair_?clips?|tie_?cuffs?|bonnets?|beanies?|turbans?|visors?|horns?|antlers?|halos?|(?:animal|kemono|kemonomimi|bunny|rabbit|cat|neko|fox|kitsune|wolf|dog|inu|bear|mouse|sheep|goat|deer|elf|demon|lop|floppy|droop)_?ears?)(?:[^a-z]|$)/i;
     const bodyGarmentRe = /(?:^|[^a-z])(?:body|base_?body|torso|waist|hips?|pelvis|chest|arms?|fore_?arms?|hands?|legs?|thighs?|calves|feet|foot|toes?|(?<!head_)dress(?:es)?|shirts?|over_?shirts?|under_?shirts?|blouses?|sleeves?|jackets?|coats?|blazers?|cardigans?|tunics?|vests?|sweaters?|hoodies?|skirts?|mini_?skirts?|over_?skirts?|pants|trousers?|shorts|(?<!(?:foot|chin|jaw|lip|eye|neck|palm|sole|ear)_)bottoms?|outer_?wear|under_?wear|garments?|cloth(?:ing|es)?|outfit|costume|(?<!head_)scarf|(?<!head_)scarves|shawls?|capes?|cloaks?|ponchos?|sash(?:es)?|belts?|corsets?|aprons?|kimonos?|hakamas?|obis?|bodice|bikini|lingerie|robes?|suits?|body_?suits?|swim_?suits?|uniforms?|stockings?|tights|socks?|leggings?|leg_?warmers?|arm_?warmers?|shoes?|boots?|loafers?|sneakers?|sandals?|heels?|slippers?|clogs?|foot_?wear|gloves?|mittens?|armor|armour|pauldrons?|bracers?|harness(?:es)?)(?:[^a-z]|$)/i;
-    const bareTopGarmentRe = /^(?:top|tops|tank_?top|crop_?top|tube_?top|halter_?top|bikini_?top|shirt_?top|top_?wear)(?:_\d+)?$/i;
+    const bareTopGarmentRe = /^(?:(?:mat|material|mtl)_)?(?:top|tops|tank_?top|crop_?top|tube_?top|halter_?top|bikini_?top|shirt_?top|top_?wear)(?:_\d+)?$/i;
+    const isPureFaceToken = s =>
+      (/(?:^|[^a-z])face/i.test(s) || (/(?:^|[^a-z])head/i.test(s) && !s.includes('band') && !s.includes('phone') && !s.includes('set') && !s.includes('wear') && !s.includes('dress') && !s.includes('scarf') && !/(?:^|[^a-z])(?:head_?wraps?|head_?gear|head_?pieces?)(?:[^a-z]|$)/i.test(s))) &&
+      !nonFaceRe.test(s);
+    const isBodyGarmentToken = s => bodyGarmentRe.test(s) || bareTopGarmentRe.test(s);
     let hasBodyMesh = false;
     toon.traverse(o => {
-      if (!o.isMesh || isOutlineMesh(o)) return;
+      if (!o.isMesh || isOutlineMesh(o) || o.visible === false) return;
       const lowN = normTokens(o.name);
-      if (o.visible !== false && (bodyGarmentRe.test(lowN) || bareTopGarmentRe.test(lowN))) {
+      const genericMesh = isGenericMeshName(o.name);
+      const nonOutlineMats = genericMesh
+        ? (Array.isArray(o.material) ? o.material : [o.material]).filter(m => m && !m.isOutline)
+        : [];
+      const matTokens = nonOutlineMats.map(m => normTokens(m.name)).filter(Boolean);
+      if (isBodyGarmentToken(lowN) || (genericMesh && matTokens.some(isBodyGarmentToken))) {
         hasBodyMesh = true;
       }
-      if (o.visible !== false && !nonFaceRe.test(lowN)) {
+      const isNonFaceHeight = nonFaceRe.test(lowN) || (genericMesh && matTokens.length > 0 && matTokens.every(mn => nonFaceRe.test(mn)));
+      if (!isNonFaceHeight) {
         nonHairBox.expandByObject(o);
       }
-      if ((lowN.includes('face') || (lowN.includes('head') && !lowN.includes('band') && !lowN.includes('phone') && !lowN.includes('set') && !lowN.includes('wear') && !lowN.includes('dress') && !lowN.includes('scarf') && !/(?:^|[^a-z])(?:head_?wraps?|head_?gear|head_?pieces?)(?:[^a-z]|$)/i.test(lowN))) && !nonFaceRe.test(lowN)) {
+      const hasUnnamedSiblingMat = genericMesh && nonOutlineMats.length > matTokens.length;
+      const isPureFace = isPureFaceToken(lowN) || (
+        genericMesh &&
+        !hasUnnamedSiblingMat &&
+        matTokens.some(isPureFaceToken) &&
+        !matTokens.some(mn => isBodyGarmentToken(mn) || nonFaceRe.test(mn))
+      );
+      if (isPureFace) {
         pureFaceBox.expandByObject(o);
       }
     });
@@ -768,10 +790,20 @@ async function start() {
       ? Math.max(sz.y * 0.20, (footPos.y - bbox.min.y) * 2.5)
       : sz.y * 0.24;
 
+    const OBLIQUE_ANGLES = [[40, 35], [-40, 35], [0, 35], [45, 45]];
+    let activeShot = '';
+    let obliqueIdx = 0;
+    let manualOrbit = false;
+    const faceX = (lEyePos && rEyePos)
+      ? (lEyePos.x + rEyePos.x) * 0.5
+      : (!pureFaceBox.isEmpty()
+          ? pureFaceBox.getCenter(new THREE.Vector3()).x
+          : (headPos ? headPos.x : ctr.x));
     const padBase = Math.max(0.03, sz.y * 0.045);
     const shots = {
       body:    [[ctr.x, ctr.y, ctr.z],                                   sz.y * 1.06, Math.max(sz.x, sz.z, sz.y * 0.55) * 1.06, padBase * 1.8, 4, 2],
-      face:    [[headPos ? headPos.x : ctr.x, faceY, faceZ],             faceH,       faceH * 0.92,                               padBase * 0.5, 0, 0],
+      face:    [[faceX, faceY, faceZ],                                   faceH,       faceH * 0.92,                               padBase * 0.5, 0, 0],
+      oblique: [[faceX, faceY, faceZ],                                   faceH * 1.08, faceH * 1.02,                              padBase * 0.55, 40, 35],
       costume: [[hipsPos ? hipsPos.x : ctr.x, costumeY, ctr.z + 0.03],   costumeH,    Math.max(costumeH * 0.92, sz.x * 0.48),     padBase * 1.0, 14, 6],
       shoes:   [[footPos ? footPos.x : ctr.x, shoesY, (footPos ? footPos.z : ctr.z) + 0.03], shoesH, shoesH * 1.12,               padBase * 0.85, 34, 22],
     };
@@ -973,17 +1005,65 @@ async function start() {
       bumpSettle(800);
     }
     function frame(id) {
-      const [target, h, w, pad, yaw, pitch] = shots[id];
+      obliqueIdx = id === 'oblique' && activeShot === 'oblique' && !manualOrbit
+        ? (obliqueIdx + 1) % OBLIQUE_ANGLES.length
+        : 0;
+      manualOrbit = false;
+      activeShot = id;
+      const [target, h, w, pad, baseYaw, basePitch] = shots[id];
+      const [yaw, pitch] = id === 'oblique' ? OBLIQUE_ANGLES[obliqueIdx] : [baseYaw, basePitch];
       const { W, H, top, bottom } = updateViewport();
       const usableH = Math.max(bottom - top, H * 0.25);
       const span = Math.max(h * H / usableH, w * H / W);
       const dist = pad + span / (2 * Math.tan(angle(camera.fov * 0.5)));
       orbit.target.fromArray(target);
-      if (id === 'face') orbit.target.y -= Math.min(h * 0.3, (span - h) * 0.35);
+      // Only spend visible headroom: a wrapped segment bar is not space above the crown.
+      const spareHeight = Math.max(0, span * usableH / H - h);
+      if (id === 'face') orbit.target.y -= Math.min(h * 0.3, spareHeight * 0.35);
       camera.position.setFromSphericalCoords(dist, angle(90 - pitch), angle(yaw)).add(orbit.target);
       orbit.update();
       flag('[data-shot]', 'shot', id);
       bumpSettle(1000);
+    }
+    function snapshotPng() {
+      const canvas = renderer.domElement;
+      const gl = renderer.getContext?.();
+      if (contextLost || !sceneReady || !gl || gl.isContextLost() || !(canvas.width > 0 && canvas.height > 0)) return null;
+      const prevBg = scene.background;
+      const prevGround = ground.visible;
+      const prevClearColor = renderer.getClearColor(new THREE.Color());
+      const prevClearAlpha = renderer.getClearAlpha();
+      let dataUrl = null;
+      try {
+        scene.background = null;
+        ground.visible = false;
+        renderer.setClearColor(0x000000, 0);
+        const a = orbit.getAzimuthalAngle() + angle(Number(light.value));
+        key.position.set(
+          ctr.x + 3.65 * lightScale * Math.sin(a),
+          ctr.y + 2.55 * lightScale,
+          ctr.z + 3.65 * lightScale * Math.cos(a)
+        );
+        rim.position.set(
+          ctr.x - 1.8 * lightScale * Math.sin(a),
+          ctr.y + 0.8 * lightScale,
+          ctr.z - 2.7 * lightScale * Math.cos(a)
+        );
+        renderer.clear(true, true, true);
+        renderer.render(scene, camera);
+        if (!contextLost && !gl.isContextLost()) {
+          const raw = canvas.toDataURL('image/png');
+          if (raw && (raw.split(',')[1] || '').length > 0) dataUrl = raw;
+        }
+      } finally {
+        scene.background = prevBg;
+        ground.visible = prevGround;
+        renderer.setClearColor(prevClearColor, prevClearAlpha);
+        if (!contextLost && !gl.isContextLost()) {
+          renderer.render(scene, camera);
+        }
+      }
+      return dataUrl;
     }
     function spin(on) {
       orbit.autoRotate = on;
@@ -1000,13 +1080,47 @@ async function start() {
       light.oninput();
       for (const sk of Object.keys(hairSegState)) hairSegState[sk] = true;
       applyHairSegVisibility();
+      obliqueIdx = 0;
+      manualOrbit = false;
       frame(innerHeight > innerWidth * 1.2 ? 'face' : 'body');
     }
 
     orbit.addEventListener('change', refresh);
     orbit.addEventListener('end', () => bumpSettle(1200));
-    orbit.addEventListener('start', () => { if (orbit.autoRotate) spin(false); });
+    orbit.addEventListener('start', () => { manualOrbit = true; if (orbit.autoRotate) spin(false); });
     $('#turn').onclick = () => spin(!orbit.autoRotate);
+    const snapBtn = $('#snapPng');
+    if (snapBtn) {
+      snapBtn.onclick = () => {
+        const dataUrl = snapshotPng();
+        if (!dataUrl) return;
+        const b64 = dataUrl.split(',')[1] || '';
+        if (!b64.length) return;
+        let bytes;
+        if (typeof Uint8Array.fromBase64 === 'function') {
+          bytes = Uint8Array.fromBase64(b64);
+        } else {
+          const bin = atob(b64);
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        }
+        if (!bytes.byteLength) return;
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+        const link = document.createElement('a');
+        let base = (document.title || 'avatar')
+          .trim()
+          .replace(/\.(?:vrm|glb|gltf|png)$/i, '')
+          .replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '_')
+          .replace(/^\s+|[.\s]+$/g, '') || 'avatar';
+        if (/^(?:con|prn|aux|nul|com[1-9\xb9\xb2\xb3]|lpt[1-9\xb9\xb2\xb3])(?:$|\.)/i.test(base)) {
+          base = `_${base}`;
+        }
+        link.href = url;
+        link.download = `${base}.png`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      };
+    }
     light.oninput = () => { if (lightOut) lightOut.value = light.value + '°'; refresh(); };
     $('#reset').onclick = reset;
     for (const button of document.querySelectorAll('[data-shot]')) button.onclick = () => frame(button.dataset.shot);

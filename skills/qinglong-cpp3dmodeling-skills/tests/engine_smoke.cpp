@@ -10,6 +10,37 @@
 #ifdef TEST_EXPORT
 #include "hair_template.hpp"
 #include "eye_template.hpp"
+#include "normal_fit.hpp"
+
+static int normalProbe(const std::string& mode) {
+    using namespace avatar;
+    head_template::HeadParams hp;
+    hp.openNeckBottom = true;
+    auto head = head_template::build(hp);
+    Mesh coat{"Coat"};
+    quadEllipsoid(coat,{0,900,0},{110,120,90},4);
+    coat.setCrease(0, 1, 2);
+    vector<normal_fit::Part> parts{normal_fit::face(head,hp), {coat,"cloth",2.0,{5}}, {head.eyeL}};
+    if (mode == "cage") {
+        normal_fit::writeCage("cage.json", parts);
+        return 0;
+    }
+    if (mode == "cage-stale") std::rotate(coat.faces.begin(),coat.faces.begin()+1,coat.faces.end());
+    auto before = normal_fit::detail::snapshot(parts);
+    const auto uv = coat.uv;
+    const auto groups = coat.group;
+    const auto edges = coat.creases;
+    try {
+        normal_fit::apply("patch.json", parts, mode=="cage-select" ? std::set<string>{"Coat"} : std::set<string>{});
+    } catch (const std::exception&) {
+        if (before != normal_fit::detail::snapshot(parts)) return 3;
+        throw;
+    }
+    if (coat.uv.size()!=uv.size() || coat.group!=groups || coat.creases!=edges) return 4;
+    for (size_t i=0; i<uv.size(); ++i) if (mag2(uv[i]-coat.uv[i])) return 5;
+    normal_fit::writeCage("after.json",parts);
+    return 0;
+}
 
 static void exportReleaseExample(const char* preload) {
     using namespace avatar;
@@ -55,6 +86,7 @@ int main(int argc, char** argv) try {
     VrmScene scene;
     const string mode = argc > 1 ? argv[1] : "pair";
 #ifdef TEST_EXPORT
+    if (mode.rfind("cage",0)==0) return normalProbe(mode);
     if (mode == "bare") {
         head_template::HeadParams hp;
         auto head = head_template::build(hp);

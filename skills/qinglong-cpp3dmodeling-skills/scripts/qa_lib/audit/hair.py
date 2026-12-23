@@ -10,6 +10,7 @@ from qa_lib.mesh_geom import (
     detect_anterior_chin_y,
     detect_body_head_neck_y,
     hair_strand_terminal_caps,
+    has_body_torso_stack,
     mesh_components,
     point_to_tris_min_mm,
     welded_mesh_components,
@@ -160,6 +161,7 @@ def _collect_hair_primitives(world_prims):
     hair_base_pts = []
     hair_base_tris = []
     head_fallback_pts = []
+    head_fallback_has_body = False
     hair_dyn_data = []
     separate_cuff_data = []
 
@@ -183,13 +185,17 @@ def _collect_hair_primitives(world_prims):
                 hair_base_pts.append(pos[fin_hb])
                 if len(idx) > 0 and np.all(fin_hb):
                     hair_base_tris.append((pos[idx[:, 0]], pos[idx[:, 1]], pos[idx[:, 2]]))
-        if is_facial_skin_mesh_name(mname) and not is_out:
-            mat_toks_f = set(tokenize_name(mat_name or ""))
+        mat_toks_f = set(tokenize_name(mat_name or ""))
+        is_face_m = is_facial_skin_mesh_name(mname)
+        is_body_face_m = bool(wp.get("m_is_body")) and (not is_face_m) and bool(mat_toks_f & {"face", "head"})
+        if (is_face_m or is_body_face_m) and not is_out:
             is_body_only_mat = bool(wp.get("m_is_body")) and ("body" in mat_toks_f) and not (mat_toks_f & {"face", "head"})
             if not (mat_toks_f & _NON_SKIN_MAT_EXCLUDE) and not is_body_only_mat:
                 fin_fs = np.all(np.isfinite(pos), axis=1)
                 if np.any(fin_fs):
                     head_fallback_pts.append(pos[fin_fs])
+                    if wp.get("m_is_body"):
+                        head_fallback_has_body = True
         if ((is_hair_dynamic_mesh_name(mname) and not is_hb_mesh) or is_vol_core) and not is_out:
             is_card = is_hair_card_mesh_name(mname)
             if is_card:
@@ -277,6 +283,7 @@ def _collect_hair_primitives(world_prims):
         "hair_base_pts": hair_base_pts,
         "hair_base_tris": hair_base_tris,
         "head_fallback_pts": head_fallback_pts,
+        "head_fallback_has_body": head_fallback_has_body,
         "hair_dyn_data": hair_dyn_data,
         "separate_cuff_data": separate_cuff_data,
     }
@@ -592,10 +599,11 @@ def audit_hair_geometry(world_prims, fwd_sign=1.0):
             raw_h = fp_ymax - fp_ymin
             if raw_h > 0.45:
                 neck_y = detect_body_head_neck_y(fp_all, fp_ymin, raw_h)
-                if neck_y is None:
+                if neck_y is None and (col.get("head_fallback_has_body") or has_body_torso_stack(fp_all, fp_ymin, raw_h)):
                     neck_y = min(max(fp_ymin + 0.78 * raw_h, fp_ymax - 0.33), fp_ymax - 0.28)
-                head_m = fp_all[:, 1] > neck_y
-                fp_crop = fp_all[head_m] if int(np.sum(head_m)) >= 12 else fp_all[:0]
+                if neck_y is not None:
+                    head_m = fp_all[:, 1] > neck_y
+                    fp_crop = fp_all[head_m] if int(np.sum(head_m)) >= 12 else fp_all[:0]
         if len(fp_crop) > 0:
             head_crop_pts = fp_crop
         fp_for_chin = fp_crop
@@ -605,11 +613,11 @@ def audit_hair_geometry(world_prims, fwd_sign=1.0):
         det_ant = detect_anterior_chin_y(fp_for_chin) if len(fp_for_chin) >= 12 else None
         if det_ant is not None:
             cand_h = float(det_ant[1] - det_ant[0])
-            if math.isfinite(cand_h) and 0.05 < cand_h <= 0.38:
+            if math.isfinite(cand_h) and 0.05 < cand_h <= 0.50:
                 head_h_m = cand_h
         if head_h_m is None and len(fp_crop) >= 4:
             cand_h = float(fp_crop[:, 1].max() - fp_crop[:, 1].min())
-            if math.isfinite(cand_h) and 0.05 < cand_h <= 0.38:
+            if math.isfinite(cand_h) and 0.05 < cand_h <= 0.50:
                 head_h_m = cand_h
     if head_h_m is None and hair_base_pts:
         bp_h = np.vstack(hair_base_pts)

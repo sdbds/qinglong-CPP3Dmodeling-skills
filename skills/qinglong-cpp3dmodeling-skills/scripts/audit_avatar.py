@@ -327,6 +327,8 @@ def inspect_model(path, gltf=None, bin_data=None, shared_ctx=None, need_fingerpr
         "detached_trims": geom_res["detached_trims"],
         "garment_cliff_spikes": geom_res["garment_cliff_spikes"],
         "face_jaw_pinch_mm": round(geom_res["face_jaw_pinch_mm"], 2),
+        "face_oblique_cheek_hollow_mm": round(geom_res.get("face_oblique_cheek_hollow_mm", 0.0), 2),
+        "face_expr_cheek_hollow_delta_mm": round(geom_res.get("face_expr_cheek_hollow_delta_mm", 0.0), 2),
         "face_cheek_norm_max_deg": round(geom_res["face_cheek_norm_max_deg"], 1),
         "face_cheek_norm_p95_deg": round(geom_res["face_cheek_norm_p95_deg"], 1),
         "face_cheek_crease_edges": geom_res["face_cheek_crease_edges"],

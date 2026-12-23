@@ -97,16 +97,42 @@ def evaluate_gates(info, stage, is_vrm_ext=False, anatomy_mode="full", hair_styl
     raw_h_sc = info.get("hair_head_scale")
     if isinstance(raw_h_sc, (int, float)) and not isinstance(raw_h_sc, bool) and math.isfinite(float(raw_h_sc)) and float(raw_h_sc) > 0.0:
         hair_scale = max(0.75, min(1.35, float(raw_h_sc)))
-        jaw_scale = hair_scale
+        jaw_scale = max(1.0, hair_scale)
     else:
         hair_scale = 1.0
         raw_hm = info.get("height_m")
         h_m_ref = float(raw_hm) if isinstance(raw_hm, (int, float)) and not isinstance(raw_hm, bool) and math.isfinite(float(raw_hm)) and float(raw_hm) > 0.0 else 1.60
-        jaw_scale = max(0.75, min(1.35, h_m_ref / 1.60))
+        jaw_scale = max(1.0, min(1.35, h_m_ref / 1.60))
 
     jaw_pinch_thr = 5.0 * jaw_scale
     if info["face_jaw_pinch_mm"] > jaw_pinch_thr:
         fail(f"Face lower-cheek/jaw silhouette has concave gaunt pinch ({info['face_jaw_pinch_mm']:.2f} mm > {jaw_pinch_thr:.1f} mm) — smooth cheek-to-chin curve convexly!")
+    oblique_hollow_mm = float(info.get("face_oblique_cheek_hollow_mm") or 0.0)
+    oblique_warn_thr = 4.5 * jaw_scale
+    oblique_fail_thr = 7.5 * jaw_scale
+    if stage >= 3 and oblique_hollow_mm > oblique_fail_thr:
+        fail(
+            f"Face 3/4 high-angle oblique cheek silhouette has sunken hollow "
+            f"({oblique_hollow_mm:.2f} mm > {oblique_fail_thr:.1f} mm) — restore convex malar-to-jaw 3D cheek fullness!"
+        )
+    elif stage >= 3 and oblique_hollow_mm > oblique_warn_thr:
+        warn(
+            f"Face 3/4 high-angle oblique cheek silhouette shows mild concavity "
+            f"({oblique_hollow_mm:.2f} mm > {oblique_warn_thr:.1f} mm; advisory)"
+        )
+    expr_hollow_delta_mm = float(info.get("face_expr_cheek_hollow_delta_mm") or 0.0)
+    expr_hollow_warn_thr = 2.5 * jaw_scale
+    expr_hollow_fail_thr = 5.0 * jaw_scale
+    if stage >= 6 and expr_hollow_delta_mm > expr_hollow_fail_thr:
+        fail(
+            f"Expression morph (EA_happy/EA_aa) caves cheek inward "
+            f"(+{expr_hollow_delta_mm:.2f} mm > {expr_hollow_fail_thr:.1f} mm; smile/speech morph caves cheek inward!)"
+        )
+    elif stage >= 6 and expr_hollow_delta_mm > expr_hollow_warn_thr:
+        warn(
+            f"Expression morph (EA_happy/EA_aa) increases cheek concavity "
+            f"(+{expr_hollow_delta_mm:.2f} mm > {expr_hollow_warn_thr:.1f} mm; verify smile/speech morph does not cave cheek inward)"
+        )
     sp_max = info.get("face_cheek_split_max_deg", info.get("face_cheek_norm_max_deg", 0.0))
     sp_p95 = info.get("face_cheek_split_p95_deg", info.get("face_cheek_norm_p95_deg", 0.0))
     sp_edges = info.get("face_cheek_split_edges", info.get("face_cheek_crease_edges", 0))

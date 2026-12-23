@@ -77,7 +77,7 @@ export function expressionAt(vrm, t, selection, available) {
   if (!names) return;
   const amount = MathUtils.smoothstep(Math.min(phase, 1 - phase), 0, .44);
   for (const entry of names.split('+')) {
-    const [name, scale] = entry.split('@');
+    const [name, scale] = entry.replace(/\([^)]*\)$/, '').split('@');
     const value = amount * (scale ? MathUtils.clamp(Number(scale) || 0, 0, 1) : 1);
     if (vrm.lookAt && Object.hasOwn(gaze, name)) {
       const [yaw, pitch] = gaze[name];
